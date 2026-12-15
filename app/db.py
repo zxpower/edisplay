@@ -73,6 +73,20 @@ CREATE TABLE IF NOT EXISTS balancing (
     price REAL NOT NULL
 );
 
+-- Offers of suppliers added by the user, ct/kWh and EUR per month with VAT. The price of a
+-- dynamic offer is the markup.
+CREATE TABLE IF NOT EXISTS offers (
+    id INTEGER PRIMARY KEY,
+    supplier TEXT NOT NULL COLLATE NOCASE,
+    name TEXT NOT NULL COLLATE NOCASE,
+    type TEXT NOT NULL CHECK (type IN ('fixed', 'dynamic')),
+    price REAL NOT NULL,
+    fee REAL NOT NULL,
+    balancing INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    UNIQUE (supplier, name)
+);
+
 CREATE VIEW IF NOT EXISTS energy_priced AS
 SELECT e.*, (
     SELECT avg(p.price) FROM prices p WHERE p.start >= e.start AND p.start < e.start + e.interval

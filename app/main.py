@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import costs, db, grid, importer, prices, queries
+from . import costs, db, grid, importer, offers, prices, queries
 
 STATIC = pathlib.Path(__file__).parent.parent / 'static'
 
@@ -86,6 +86,17 @@ class Tariff(BaseModel):
 class Balancing(BaseModel):
     """Balancing capacity fee of a month, ct/kWh without VAT"""
     price: float = Field(ge=-100, le=100, allow_inf_nan=False)
+
+
+class Offer(BaseModel):
+    """Offer of a supplier, ct/kWh and EUR per month with VAT"""
+    supplier: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=100)
+    type: Literal['fixed', 'dynamic']
+    price: float = Field(ge=-100, le=1000, allow_inf_nan=False)
+    fee: float = Field(0, ge=0, le=10000, allow_inf_nan=False)
+    balancing: bool = True
+    note: str = Field('', max_length=500)
 
 
 class SqlQuery(BaseModel):
@@ -177,6 +188,34 @@ def compare_plans(meter: str, first: date, last: date, phases: Literal['1', '3']
     """Compare the grid tariff plans."""
     with db.connect() as conn:
         return grid.compare_plans(conn, meter, first, last, int(phases), amperes)
+
+
+@app.get('/api/offers/compare')
+def compare_offers(meter: str, first: date, last: date):
+    """Compare the offers of the suppliers."""
+    with db.connect() as conn:
+        return offers.compare_offers(conn, meter, first, last)
+
+
+@app.post('/api/offers')
+def save_offer(body: Offer):
+    """Add an own offer or replace the one with the same supplier and name."""
+    with db.connect() as conn:
+        conn.execute(
+            'INSERT OR REPLACE INTO offers (supplier, name, type, price, fee, balancing, note) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (body.supplier.strip(), body.name.strip(), body.type, body.price, body.fee,
+             body.balancing, body.note.strip()))
+        return offers.get_own_offers(conn)
+
+
+@app.delete('/api/offers/{offer}')
+def delete_offer(offer: int):
+    """Delete an own offer."""
+    with db.connect() as conn:
+        if not conn.execute('DELETE FROM offers WHERE id = ?', (offer,)).rowcount:
+            raise HTTPException(404, 'Offer not found')
+        return offers.get_own_offers(conn)
 
 
 @app.get('/api/costs')

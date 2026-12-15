@@ -426,7 +426,7 @@ function renderCosts(result, data, name) {
   result.redraw();
 }
 
-function fillCostMonths() {
+function fillMonths(page) {
   const meter = meters.find(({ id }) => id === state.meter);
   const months = [];
   if (meter?.first) {
@@ -438,23 +438,30 @@ function fillCostMonths() {
     select.value = months.includes(previous) && select.meter === state.meter ? previous : preferred ?? '';
     select.meter = state.meter;
   };
-  fill($('#costs-from'), months.at(-12) ?? months[0]);
-  fill($('#costs-to'), months.at(-1));
+  fill($(`#${page}-from`), months.at(-12) ?? months[0]);
+  fill($(`#${page}-to`), months.at(-1));
+}
+
+// Get the parameters for the selected months, null if there are no readings
+function getMonths(page) {
+  fillMonths(page);
+  const [from, to] = [$(`#${page}-from`).value, $(`#${page}-to`).value];
+  if (!from) return null;
+  const end = toDate(`${to}-01`);
+  end.setUTCMonth(end.getUTCMonth() + 1, 0);
+  return { meter: state.meter, first: `${from}-01`, last: toText(end) };
 }
 
 function showCosts() {
   const result = $('#costs-result');
-  fillCostMonths();
-  const [from, to] = [$('#costs-from').value, $('#costs-to').value];
-  if (!from) {
+  const parameters = getMonths('costs');
+  if (!parameters) {
     result.replaceChildren(element('p', { className: 'card' }, 'There are no readings yet.'));
     $('#grid-result').replaceChildren();
     return;
   }
-  const end = toDate(`${to}-01`);
-  end.setUTCMonth(end.getUTCMonth() + 1, 0);
-  const parameters = { meter: state.meter, first: `${from}-01`, last: toText(end) };
-  attempt(() => Promise.all([load(result, 'costs', parameters, `costs-${from}-${to}`, renderCosts), showGridPlans(parameters)]));
+  const name = `costs-${parameters.first.slice(0, 7)}-${parameters.last.slice(0, 7)}`;
+  attempt(() => Promise.all([load(result, 'costs', parameters, name, renderCosts), showGridPlans(parameters)]));
 }
 
 // Recommendation of the grid tariff plan
@@ -516,6 +523,102 @@ function renderGridPlans(node, data, current) {
       months.map((month) => [`${month.estimated ? '≈ ' : ''}${formatDate(`${month.month}-01`, { month: 'long', year: 'numeric' })}`, { number: number(month.consumed) }, ...cells(month.costs, month.cheapest)]),
       ['Total', { number: number(months.reduce((sum, month) => sum + month.consumed, 0)) }, ...cells(totals, cheapest)])),
     element('p', { className: 'muted' }, `Grid fees with ${number(data.vat, 0)}% VAT, ✓ is the cheapest. For this connection Speciālais is the cheapest below ${number(limits[0], 0)} kWh per month and Jaudīgais above ${number(limits[1], 0)} kWh.`));
+}
+
+// Offers of the suppliers
+
+const OFFER_TYPES = { fixed: 'Fixed', dynamic: 'Nord Pool', schedule: 'By time of day' };
+
+function showSuppliers() {
+  const result = $('#suppliers-result');
+  const parameters = getMonths('suppliers');
+  if (!parameters) {
+    result.replaceChildren(element('p', { className: 'card' }, 'There are no readings yet.'));
+    return;
+  }
+  attempt(() => load(result, 'offers/compare', parameters, `suppliers-${parameters.first.slice(0, 7)}-${parameters.last.slice(0, 7)}`, renderSuppliers));
+}
+
+function describePrice(offer) {
+  if (offer.type === 'dynamic') return `Nord Pool + ${number(offer.price)}`;
+  const other = offer.schedule.slice(0, 1).map((period) => (period.type === 'dynamic' ? 'Nord Pool' : number(period.price)));
+  return [number(offer.price), ...other].join(' / ');
+}
+
+function fillOffer(offer) {
+  const form = $('#offer-form');
+  ['supplier', 'name', 'type', 'price', 'fee', 'balancing', 'note'].forEach((name) => { form.elements[name].value = offer[name]; });
+  form.scrollIntoView({ block: 'center' });
+}
+
+function renderSuppliers(result, data, name) {
+  result.replaceChildren();
+  const { current, consumed, average_usage: usage } = data;
+  if (!data.offers.length) {
+    result.append(element('p', { className: 'card' }, 'There are no readings with prices for this period.'));
+    return;
+  }
+  const type = $('#offer-type').value;
+  const offers = data.offers.filter((offer) => offer.suitable && (!type || offer.type === type));
+  const unsuitable = data.offers.filter((offer) => !offer.suitable && (!type || offer.type === type));
+  const note = (text) => element('p', { className: 'note' }, text);
+  const label = (offer) => [offer.supplier, offer.name].filter(Boolean).join(' ');
+  const best = offers[0];
+
+  if (best) {
+    let text = `${label(best)} is the cheapest offer for this consumption: ${number(best.monthly)} € per month.`;
+    if (current) {
+      const saving = current.monthly - best.monthly;
+      text = saving > 0.005
+        ? `${label(best)} is the cheapest offer, ${number(saving)} € per month less than your current contract.`
+        : `Your current contract is cheaper than all these offers. The closest is ${label(best)}, ${number(Math.abs(saving))} € per month more.`;
+    }
+    result.append(element('p', { className: 'headline' }, text));
+  }
+  if (!current) result.append(note('Enter the prices of your current contract in Settings to compare the offers with it.'));
+  if (data.unpriced_hours) result.append(note(`${number(data.unpriced_hours, 0)} hours without a Nord Pool price are not included.`));
+  if (data.months_without_balancing.length) result.append(note(`The balancing capacity fee is not entered for ${data.months_without_balancing.join(', ')}. Add it in Settings.`));
+  if (data.months < 11) result.append(note('Consumption and Nord Pool prices change during the year, so choose 12 months for a reliable comparison.'));
+
+  const rows = [...offers, ...(current ? [current] : [])].sort((a, b) => a.cost - b.cost);
+  const exitFee = (fee) => (fee === null ? '–' : fee ? `up to ${number(fee)}` : 'none');
+  const cells = (offer) => [
+    offer.supplier, offer.name, { number: describePrice(offer) }, { number: number(offer.fee) },
+    { number: number(offer.monthly) }, offer === current || !current ? { number: '' } : signed(offer.monthly - current.monthly),
+    offer === current ? '' : exitFee(offer.exit_fee), offer.note];
+  const columns = ['Supplier', 'Offer', 'Price, ct/kWh', 'Fee, €', 'Cost, €/month', 'Difference, €', 'Leaving early, €', 'Notes'];
+  const list = table(columns, rows.map(cells));
+  $$('tbody tr', list).forEach((row, i) => {
+    const offer = rows[i];
+    if (offer === current) row.className = 'current';
+    if (!offer.id) return;
+    const change = element('button', { type: 'button' }, 'Edit');
+    change.addEventListener('click', () => fillOffer(offer));
+    const remove = element('button', { type: 'button' }, 'Delete');
+    remove.addEventListener('click', () => confirm(`Delete the offer ${label(offer)}?`) && attempt(async () => {
+      await api(`offers/${offer.id}`, { method: 'DELETE' });
+      showSuppliers();
+    }));
+    row.cells[1].append(change, remove);
+  });
+  const csv = element('button', { type: 'button' }, 'Download CSV');
+  csv.addEventListener('click', () => download(`${name}.csv`, ['Supplier', 'Offer', 'Type', 'Price or markup, ct/kWh', 'Fee, EUR/month', 'Cost, EUR/month', 'Cost of period, EUR', 'Notes'],
+    rows.map((offer) => [offer.supplier, offer.name, OFFER_TYPES[offer.type], offer.price, offer.fee, offer.monthly, offer.cost, offer.note])));
+
+  result.append(element('div', { className: 'card' },
+    element('h2', {}, 'Offers'),
+    element('div', { className: 'table-wrap offers' }, list),
+    element('p', { className: 'muted' }, `Costs of ${number(consumed, 0)} kWh (${number(usage, 0)} kWh per month) with VAT, the monthly fee and the balancing capacity fee. Grid fees are not included, because they are the same with all suppliers. Fixed prices are the ones offered now, Nord Pool prices are from the selected months and can be different in the future.`),
+    ...(unsuitable.length ? [element('p', { className: 'muted' }, `Not shown, because they are for a different consumption: ${unsuitable.map((offer) => `${label(offer)} (${offer.min_usage ? `from ${offer.min_usage}` : `up to ${offer.max_usage}`} kWh per month)`).join(', ')}.`)] : []),
+    element('p', { className: 'muted' }, 'The included offers are from ', element('a', { href: 'https://www.energija24.lv/', target: '_blank', rel: 'noreferrer' }, 'energija24.lv'), ` on ${longDate(data.offers_date)}. Check the price and the terms with the supplier before signing, and the fee for leaving your current contract.`),
+    csv));
+}
+
+async function saveOffer(form) {
+  const values = Object.fromEntries(new FormData(form));
+  await api('offers', { method: 'POST', json: { ...values, price: Number(values.price), fee: Number(values.fee) } });
+  form.reset();
+  showSuppliers();
 }
 
 // Custom view
@@ -716,12 +819,13 @@ async function loadMeters() {
 // Navigation and events
 
 function showPage() {
-  const page = ['dashboard', 'costs', 'custom', 'sql', 'settings'].find((name) => location.hash === `#${name}`) ?? 'dashboard';
+  const page = ['dashboard', 'costs', 'suppliers', 'custom', 'sql', 'settings'].find((name) => location.hash === `#${name}`) ?? 'dashboard';
   $$('main > section').forEach((section) => { section.hidden = section.id !== page; });
   $$('nav a').forEach((link) => (link.hash === `#${page}` ? link.setAttribute('aria-current', 'page') : link.removeAttribute('aria-current')));
   showError();
   if (page === 'dashboard') showDashboard();
   if (page === 'costs') showCosts();
+  if (page === 'suppliers') showSuppliers();
   if (page === 'custom') showCustom();
   if (page === 'settings') attempt(() => Promise.all([loadTariffs(), api('balancing').then(showBalancing)]));
 }
@@ -753,10 +857,15 @@ $('#grid-connection').addEventListener('change', (event) => {
   showOptions();
   showCosts();
 });
-$$('#costs-from, #costs-to').forEach((select) => select.addEventListener('change', (event) => {
-  if ($('#costs-from').value > $('#costs-to').value) $$('#costs-from, #costs-to').forEach((other) => { other.value = event.target.value; });
-  showCosts();
-}));
+[['costs', showCosts], ['suppliers', showSuppliers]].forEach(([page, show]) => {
+  const selects = [$(`#${page}-from`), $(`#${page}-to`)];
+  selects.forEach((select) => select.addEventListener('change', () => {
+    if (selects[0].value > selects[1].value) selects.forEach((other) => { other.value = select.value; });
+    show();
+  }));
+});
+$('#offer-type').addEventListener('change', showSuppliers);
+$('#offer-form').addEventListener('submit', (event) => { event.preventDefault(); attempt(() => saveOffer(event.target)); });
 
 $('#custom-form').addEventListener('submit', (event) => { event.preventDefault(); showCustom(); });
 $('#group').addEventListener('change', (event) => { $('#weekday-label').hidden = event.target.value !== 'profile-hour'; });

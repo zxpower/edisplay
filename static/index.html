@@ -13,6 +13,7 @@
     <nav>
       <a href="#dashboard">Dashboard</a>
       <a href="#costs">Costs</a>
+      <a href="#suppliers">Suppliers</a>
       <a href="#custom">Custom view</a>
       <a href="#sql">SQL</a>
       <a href="#settings">Settings</a>
@@ -56,6 +57,36 @@
         <h2>Grid tariff plan</h2>
         <div class="filters"><label>Connection <select id="grid-connection"><option value="">From the prices in Settings</option></select></label></div>
         <div id="grid-result"></div>
+      </div>
+    </section>
+
+    <section id="suppliers" hidden>
+      <div class="filters">
+        <label>Meter <select class="meter"></select></label>
+        <label>From <select id="suppliers-from"></select></label>
+        <label>To <select id="suppliers-to"></select></label>
+        <label>Price
+          <select id="offer-type">
+            <option value="">All</option><option value="fixed">Fixed</option><option value="dynamic">Nord Pool</option><option value="schedule">By time of day</option>
+          </select>
+        </label>
+      </div>
+      <div class="result" id="suppliers-result"></div>
+      <div class="card">
+        <h2>Add or change an offer</h2>
+        <p class="muted">Enter the prices <strong>with VAT</strong>, as suppliers advertise them. An offer with the same supplier and name replaces the included one.</p>
+        <form id="offer-form">
+          <div class="fields">
+            <label>Supplier <input name="supplier" required maxlength="100"></label>
+            <label>Name <input name="name" required maxlength="100"></label>
+            <label>Type <select name="type"><option value="fixed">Fixed price</option><option value="dynamic">Nord Pool price and markup</option></select></label>
+            <label>Price or markup, ct/kWh <input type="number" name="price" step="any" min="-100" max="1000" required></label>
+            <label>Monthly fee, € <input type="number" name="fee" step="any" min="0" value="0" required></label>
+            <label>Balancing capacity fee <select name="balancing"><option value="true">Charged separately</option><option value="false">Included in the price</option></select></label>
+            <label>Note <input name="note" maxlength="500"></label>
+          </div>
+          <button class="primary">Save</button>
+        </form>
       </div>
     </section>
 

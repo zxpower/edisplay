@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from app import cli, costs, db, grid, importer, prices, queries
+from app import cli, costs, db, grid, importer, offers, prices, queries
 from app.main import app
 
 TODAY = date(2026, 12, 16)
@@ -422,3 +422,83 @@ def test_grid_plan_api():
         result = client.get('/api/plans/compare', params=params | {'phases': 3}).json()
         assert result['cheapest'] == 'powerful' and result['vat'] == 21
         assert client.get('/api/plans/compare', params=params | {'phases': 2}).status_code == 422
+
+
+def compare_offers(first='2026-06-01', last='2026-06-30', today=TODAY):
+    """Compare the offers, returns the result and the offers by name."""
+    with db.connect() as conn:
+        result = offers.compare_offers(conn, 'm1', date.fromisoformat(first),
+                                       date.fromisoformat(last), today)
+    return result, {f"{offer['supplier']} {offer['name']}": offer for offer in result['offers']}
+
+
+def test_offers():
+    # 720 kWh, 1 kWh each hour, the Nord Pool price is 10 ct and the balancing fee 0.387 ct
+    load_month(2026, 6, 720)
+    prices.update_prices()
+    result, found = compare_offers()
+    assert result['consumed'] == pytest.approx(720) and result['months'] == 1
+    assert len(found) == len(offers.OFFERS)
+    balancing = 720 * 0.00387 * 1.21
+    assert found['Virši Fiksētā elektrība, 24 months']['cost'] == pytest.approx(
+        720 * 0.1335 + 1.98 + balancing)
+    assert found['Virši Dinamiskā elektrība']['cost'] == pytest.approx(
+        720 * (0.121 + 0.0092) + 1.98 + balancing)
+    assert found['Elektrum Dinamiskais']['cost'] == pytest.approx(720 * (0.121 + 0.01498) + 1)
+    assert not found['Elektrum Ekonomiskais']['suitable']
+    assert found['Elektrum Izdevīgais 600']['suitable']
+    all_costs = [offer['cost'] for offer in result['offers']]
+    assert all_costs == sorted(all_costs)
+
+
+def test_offers_by_time_of_day():
+    load_month(2026, 6, 720)
+    prices.update_prices()
+    _, found = compare_offers()
+    balancing = 720 * 0.00387 * 1.21
+    # June 2026 has 8 weekend days, and 23 and 24 June are on workdays
+    for name, hours in (('Naksnīgais', 30 * 6), ('Rosīgais', 20 * 9), ('Brīvdienīgais', 10 * 9),
+                        ('Mājīgais', 30 * 8)):
+        assert found[f'Ignitis {name}']['cost'] == pytest.approx(
+            hours * 0.076 + (720 - hours) * 0.173 + 2 + balancing), name
+    assert found['Elektrum Nakts Dinamiskais']['cost'] == pytest.approx(
+        30 * 15 * 0.14395 + 30 * 9 * (0.121 + 0.01498) + 3.5)
+
+
+def test_offer_tiers_and_incomplete_month():
+    load_month(2026, 6, 60, days=15)
+    prices.update_prices()
+    _, found = compare_offers()
+    assert found['Elektrum Dinamiskais']['cost'] == pytest.approx(30 * (0.121 + 0.01498) + 2 / 2)
+    assert found['Elektrum Dinamiskais']['monthly'] == pytest.approx(60 * (0.121 + 0.01498) + 2)
+
+
+def test_free_days():
+    free = ('2026-01-01', '2026-04-03', '2026-04-06', '2026-05-01', '2026-05-04', '2026-06-13',
+            '2024-11-18', '2025-05-05', '2029-11-19', '2025-04-18', '2025-04-21', '2026-12-31')
+    assert all(offers.is_free_day(date.fromisoformat(day)) for day in free)
+    work = ('2026-04-02', '2026-04-07', '2026-05-05', '2026-11-17', '2026-12-23')
+    assert not any(offers.is_free_day(date.fromisoformat(day)) for day in work)
+
+
+def test_current_contract_and_own_offers():
+    load_month(2026, 6, 720)
+    prices.update_prices()
+    assert compare_offers()[0]['current'] is None
+    with db.connect() as conn:
+        costs.save_tariff(conn, 'm1', date(2026, 1, 1), TARIFF)
+    current = compare_offers()[0]['current']
+    assert current['cost'] == pytest.approx((720 * TARIFF['fixed_price'] / 100
+                                             + TARIFF['fixed_fee']) * 1.21)
+    offer = {'supplier': 'virši', 'name': 'Dinamiskā elektrība', 'type': 'dynamic', 'price': 0.5,
+             'fee': 1, 'balancing': False}
+    with TestClient(app, base_url='http://localhost') as client:
+        client.post('/api/offers', json=offer)
+        saved, = client.post('/api/offers', json=offer | {'price': 0.4}).json()
+        assert client.post('/api/offers', json=offer | {'type': 'schedule'}).status_code == 422
+        result, found = compare_offers()
+        assert len(result['offers']) == len(offers.OFFERS)
+        assert found['virši Dinamiskā elektrība']['cost'] == pytest.approx(720 * 0.125 + 1)
+        assert client.delete(f"/api/offers/{saved['id']}").json() == []
+        assert client.delete('/api/offers/99').status_code == 404
+    assert 'Virši Dinamiskā elektrība' in compare_offers()[1]

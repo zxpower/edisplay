@@ -6,6 +6,7 @@ Local dashboard for the electricity consumption data saved by `hourly.py` of the
 
 - **Dashboard**: consumption, electricity sent to the grid and prices by day, month or year as bars or lines
 - **Costs**: monthly comparison of a fixed price and Nord Pool including all fees, and the cheapest grid tariff plan
+- **Suppliers**: costs of your consumption with the offers of other suppliers
 - **Custom view**: choose the period, grouping and values without writing a query
 - **SQL**: run your own queries
 - **Settings**: import files, name the meters and enter the prices
@@ -68,6 +69,18 @@ The Costs page also calculates the grid fees of the selected months with the Spe
 - Choose at least 12 months, because the consumption changes during the year. The recommendation assumes that it will be similar in the future.
 
 The rates are in `app/grid.py` and have to be changed there when Sadales tīkls changes them. They are from a comparison site and not from Sadales tīkls directly, so check them before changing the plan.
+
+## Suppliers
+
+![Costs with the offers of the suppliers](docs/suppliers.png)
+
+The Suppliers page calculates what the consumption of the selected months would cost with each offer and compares it with the current contract from Settings.
+
+- Offers with a fixed price, the Nord Pool price and prices that depend on the time of day are compared. The last ones use the hour of each reading, weekends and public holidays.
+- The costs have the electricity, the monthly fee, the balancing capacity fee and VAT. Grid fees are the same with all suppliers, so they are left out.
+- Fixed prices are the current offers, but Nord Pool prices are from the past.
+- The included offers are in `app/offers.py`, copied from [energija24.lv](https://www.energija24.lv/) on 16 December 2026. They are not updated automatically. Newer prices and personal offers can be added on the page and replace the included ones with the same supplier and name.
+- Terms that could not be confirmed are described in the notes of the offer. Check the offer with the supplier before signing.
 
 ## Data
 
