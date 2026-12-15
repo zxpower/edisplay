@@ -2,9 +2,26 @@
 
 Local dashboard for the electricity consumption data saved by `hourly.py` of the [AS Sadales tīkls scraper](https://github.com/zxpower/st), with Nord Pool prices of Latvia.
 
+![Dashboard with the consumption and prices of a month](docs/dashboard.png)
+
+- **Dashboard**: consumption, electricity sent to the grid and prices by day, month or year as bars or lines
+- **Costs**: monthly comparison of a fixed price and Nord Pool including all fees, and the cheapest grid tariff plan
+- **Custom view**: choose the period, grouping and values without writing a query
+- **SQL**: run your own queries
+- **Settings**: import files, name the meters and enter the prices
+
+The screenshots have invented readings.
+
 ## Start
 
-Docker is required.
+Docker is required. Download the data with the [scraper](https://github.com/zxpower/st) first, by default it is expected in `../st/data`:
+
+```bash
+git clone https://github.com/zxpower/edisplay
+cd edisplay
+```
+
+Then build the container and import the data:
 
 ```bash
 docker compose up -d --build
@@ -13,12 +30,14 @@ docker compose exec edisplay import
 
 Open http://localhost:8090. There is no login, so the page is available only on this computer.
 
-By default the files are read from `../st/data`. To change the directory or the port, create an `.env` file:
+To change the directory of the files or the port, create an `.env` file:
 
 ```bash
 EDISPLAY_FILES=/path/to/data
 EDISPLAY_PORT=8091
 ```
+
+To update, get the latest version and run `docker compose up -d --build` again. The data is kept.
 
 ## Import
 
@@ -28,6 +47,8 @@ Names of the meters are changed in Settings.
 
 ## Costs
 
+![Monthly comparison of the costs](docs/costs.png)
+
 Enter the prices of each meter in Settings to compare a fixed price with Nord Pool. The Costs page compares the months and the dashboard shows the total costs of the selected period. Each entry is valid until the next one, so changes of the contract or the grid fees can be added without affecting the earlier costs.
 
 - Prices are entered without VAT, the costs include it.
@@ -36,6 +57,17 @@ Enter the prices of each meter in Settings to compare a fixed price with Nord Po
 - Grid fees of Sadales tīkls consist of a price for each kWh and a monthly capacity fee. The values of the Pamata, Speciālais and Jaudīgais plans can be filled in automatically.
 - Monthly fees are divided by days and counted only for the days with readings.
 - Electricity sent to the grid is not included in the comparison.
+
+### Grid tariff plan
+
+The Costs page also calculates the grid fees of the selected months with the Speciālais, Pamata and Jaudīgais plans and recommends the cheapest one.
+
+- The connection (phases and amperes) is found from the grid fees in Settings, or can be chosen on the page.
+- The rates of 2027 are used for all months, because the Jaudīgais plan is available from January 2027.
+- Incomplete months are estimated from the average of the available days, months with less than 7 days are skipped.
+- Choose at least 12 months, because the consumption changes during the year. The recommendation assumes that it will be similar in the future.
+
+The rates are in `app/grid.py` and have to be changed there when Sadales tīkls changes them. They are from a comparison site and not from Sadales tīkls directly, so check them before changing the plan.
 
 ## Data
 
@@ -64,3 +96,7 @@ source venv/bin/activate
 pip3 install -r requirements-dev.txt
 python3 -m pytest
 ```
+
+## License
+
+[MIT](LICENSE). The included [Apache ECharts](https://echarts.apache.org/) has the Apache License 2.0.

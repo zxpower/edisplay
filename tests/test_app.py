@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from app import cli, costs, db, importer, prices, queries
+from app import cli, costs, db, grid, importer, prices, queries
 from app.main import app
 
 TODAY = date(2026, 12, 16)
@@ -364,3 +364,61 @@ def test_upgrade_of_tariffs():
     with db.connect() as conn:
         tariff, = costs.get_tariffs(conn, 'm1')
     assert tariff['fixed_price'] == 12 and tariff['fixed_balancing'] is True
+
+
+def compare(first, last, phases=3, amperes=25, today=TODAY):
+    """Compare the grid tariff plans."""
+    with db.connect() as conn:
+        return grid.compare_plans(conn, 'm1', date.fromisoformat(first), date.fromisoformat(last),
+                                  phases, amperes, today)
+
+
+def load_month(year, month, kwh, days=31):
+    """Import a month with the same consumption each hour."""
+    start = date(year, month, 1)
+    all_days = [start + timedelta(days=i) for i in range(31)]
+    all_days = [day for day in all_days if day.month == month]
+    hours = (db.day_start(all_days[-1] + timedelta(days=1)) - db.day_start(start)) / 3600
+    load(*((f'{day}.json', make_file(day, 60, value=kwh / hours)) for day in all_days[:days]))
+
+
+def test_grid_plans():
+    for month, kwh in ((7, 60), (8, 400), (10, 900)):
+        load_month(2026, month, kwh)
+    result = compare('2026-07-01', '2026-10-31')
+    assert [month['cheapest'] for month in result['months']] == ['special', 'basic2027', 'powerful']
+    assert [month['consumed'] for month in result['months']] == pytest.approx([60, 400, 900])
+    assert result['months'][1]['costs']['basic2027'] == pytest.approx((400 * .03865 + 20.5) * 1.21)
+    assert result['months'][2]['costs']['powerful'] == pytest.approx((900 * .0201 + 35) * 1.21)
+    assert result['cheapest'] == 'basic2027' and not result['available']
+    assert result['switching'] == pytest.approx(
+        sum(month['costs'][month['cheapest']] for month in result['months']))
+    assert result['switching'] < result['totals']['basic2027']
+
+
+@pytest.mark.parametrize('phases,amperes,special,powerful', [(1, 16, 26, 207), (3, 16, 65, 500)])
+def test_grid_plan_limits(phases, amperes, special, powerful):
+    # The limits published by Sadales tīkls are 26, 65 and 208 kWh
+    limits = compare('2026-01-01', '2026-01-31', phases, amperes)['limits']
+    assert limits == pytest.approx([special, powerful], abs=1)
+
+
+def test_incomplete_months_are_estimated():
+    load_month(2026, 10, 900, days=10)
+    load_month(2026, 11, 900, days=6)
+    result = compare('2026-10-01', '2026-11-30')
+    month, = result['months']
+    # October has 25 hours on the 25th
+    assert month['estimated'] and month['consumed'] == pytest.approx(900)
+    assert result['skipped'] == ['2026-11']
+    assert compare('2026-01-01', '2026-02-28')['cheapest'] is None
+
+
+def test_grid_plan_api():
+    load_month(2026, 10, 900)
+    with TestClient(app, base_url='http://localhost') as client:
+        assert client.get('/api/plans').json()['powerful'] == {'price': 2.01, '1': 0.58, '3': 1.4}
+        params = {'meter': 'm1', 'first': '2026-10-01', 'last': '2026-10-31', 'amperes': 25}
+        result = client.get('/api/plans/compare', params=params | {'phases': 3}).json()
+        assert result['cheapest'] == 'powerful' and result['vat'] == 21
+        assert client.get('/api/plans/compare', params=params | {'phases': 2}).status_code == 422

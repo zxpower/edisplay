@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import costs, db, importer, prices, queries
+from . import costs, db, grid, importer, prices, queries
 
 STATIC = pathlib.Path(__file__).parent.parent / 'static'
 
@@ -163,6 +163,20 @@ def save_balancing(month: Annotated[str, Path(pattern=r'^20\d{2}-(0[1-9]|1[0-2])
     with db.connect() as conn:
         conn.execute('INSERT OR REPLACE INTO balancing VALUES (?, ?)', (month, body.price))
         return costs.get_balancing(conn)
+
+
+@app.get('/api/plans')
+def plans():
+    """Get the rates of the grid tariff plans."""
+    return grid.PLANS
+
+
+@app.get('/api/plans/compare')
+def compare_plans(meter: str, first: date, last: date, phases: Literal['1', '3'],
+                  amperes: Annotated[int, Query(ge=1, le=1000)]):
+    """Compare the grid tariff plans."""
+    with db.connect() as conn:
+        return grid.compare_plans(conn, meter, first, last, int(phases), amperes)
 
 
 @app.get('/api/costs')

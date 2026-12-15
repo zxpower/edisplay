@@ -26,8 +26,9 @@ ORDER BY name, month`,
 };
 
 const saved = JSON.parse(localStorage.getItem('edisplay') || '{}');
-const state = { meter: saved.meter, type: saved.type || 'bar', price: saved.price ?? true, period: 'day', date: null };
+const state = { meter: saved.meter, type: saved.type || 'bar', price: saved.price ?? true, connections: saved.connections ?? {}, period: 'day', date: null };
 let meters = [];
+let plans = {};
 let sqlResult = null;
 
 // Helpers
@@ -447,11 +448,74 @@ function showCosts() {
   const [from, to] = [$('#costs-from').value, $('#costs-to').value];
   if (!from) {
     result.replaceChildren(element('p', { className: 'card' }, 'There are no readings yet.'));
+    $('#grid-result').replaceChildren();
     return;
   }
   const end = toDate(`${to}-01`);
   end.setUTCMonth(end.getUTCMonth() + 1, 0);
-  attempt(() => load(result, 'costs', { meter: state.meter, first: `${from}-01`, last: toText(end) }, `costs-${from}-${to}`, renderCosts));
+  const parameters = { meter: state.meter, first: `${from}-01`, last: toText(end) };
+  attempt(() => Promise.all([load(result, 'costs', parameters, `costs-${from}-${to}`, renderCosts), showGridPlans(parameters)]));
+}
+
+// Recommendation of the grid tariff plan
+
+const PLAN_NAMES = { special: 'Speciālais', basic: 'Pamata', basic2027: 'Pamata', powerful: 'Jaudīgais' };
+
+async function showGridPlans(parameters) {
+  const { meter } = parameters;
+  const tariffs = await api(`meters/${encodeURIComponent(meter)}/tariffs`);
+  if (meter !== state.meter) return;
+  const today = toText(new Date());
+  const tariff = tariffs.filter(({ valid_from: validFrom }) => validFrom <= today).at(-1) ?? tariffs[0];
+  const current = tariff ? findPlan(tariff) : null;
+  const connection = state.connections[meter] ?? (current && `${current.phases}-${current.amperes}`) ?? '';
+  $('#grid-connection').value = connection;
+  if (!connection) {
+    $('#grid-result').replaceChildren(element('p', {}, 'Choose the connection of this meter to get a recommendation.'));
+    return;
+  }
+  const [phases, amperes] = connection.split('-');
+  await load($('#grid-result'), 'plans/compare', { ...parameters, phases, amperes }, '', (node, data) => renderGridPlans(node, data, current && PLAN_NAMES[current.name]));
+}
+
+function listMonths(months) {
+  return months.map(({ month }) => formatDate(`${month}-01`, { month: 'short', year: 'numeric' })).join(', ');
+}
+
+function renderGridPlans(node, data, current) {
+  const names = ['special', 'basic2027', 'powerful'];
+  const { months, totals, cheapest, switching, limits } = data;
+  node.replaceChildren();
+  const skipped = data.skipped.length ? [element('p', { className: 'note' }, `Months with less than 7 days of readings are not included: ${listMonths(data.skipped.map((month) => ({ month })))}.`)] : [];
+  if (!months.length) {
+    node.append(element('p', {}, 'There are not enough readings for a recommendation.'), ...skipped);
+    return;
+  }
+
+  const currentKey = names.find((name) => PLAN_NAMES[name] === current);
+  const period = months.length === 1 ? 'this month' : `these ${months.length} months`;
+  let text = `${PLAN_NAMES[cheapest]} is the cheapest plan for ${period}`;
+  if (currentKey === cheapest) text += ', so there is no need to change your current plan.';
+  else if (currentKey) text += `: ${number(totals[currentKey] - totals[cheapest])} € less than your current plan ${current}.`;
+  else text += '.';
+  node.append(element('p', { className: 'headline' }, text));
+
+  const extra = totals[cheapest] - switching;
+  if (extra >= 0.005) {
+    const groups = names.map((name) => [name, months.filter((month) => month.cheapest === name)]).filter(([, list]) => list.length);
+    node.append(element('p', {}, `Changing the plan between months would save another ${number(extra)} €: ${groups.map(([name, list]) => `${PLAN_NAMES[name]} in ${listMonths(list)}`).join('; ')}.`));
+  }
+  node.append(...skipped);
+  if (months.some((month) => month.estimated)) node.append(element('p', { className: 'note' }, 'Months marked with ≈ are incomplete, so their consumption is estimated from the average of the available days.'));
+  if (months.length < 12) node.append(element('p', { className: 'note' }, 'Consumption changes during the year, so choose at least 12 months for a reliable recommendation.'));
+  if (!data.available) node.append(element('p', { className: 'note' }, 'The comparison uses the rates valid from January 2027. The Jaudīgais plan is not available before that.'));
+
+  const cells = (costs, best) => names.map((name) => ({ number: `${name === best ? '✓ ' : ''}${number(costs[name])}` }));
+  node.append(
+    element('div', { className: 'table-wrap' }, table(['Month', 'Consumed, kWh', ...names.map((name) => `${PLAN_NAMES[name]}, €`)],
+      months.map((month) => [`${month.estimated ? '≈ ' : ''}${formatDate(`${month.month}-01`, { month: 'long', year: 'numeric' })}`, { number: number(month.consumed) }, ...cells(month.costs, month.cheapest)]),
+      ['Total', { number: number(months.reduce((sum, month) => sum + month.consumed, 0)) }, ...cells(totals, cheapest)])),
+    element('p', { className: 'muted' }, `Grid fees with ${number(data.vat, 0)}% VAT, ✓ is the cheapest. For this connection Speciālais is the cheapest below ${number(limits[0], 0)} kWh per month and Jaudīgais above ${number(limits[1], 0)} kWh.`));
 }
 
 // Custom view
@@ -534,13 +598,6 @@ function showMeters() {
   $('#meters').replaceChildren(...(rows.length ? rows : [element('p', { className: 'muted' }, 'Meters are added when their readings are imported.')]));
 }
 
-// Values without VAT: ct/kWh and EUR per month for each ampere of a connection with 1 or 3 phases
-const PLANS = {
-  basic: { price: 3.962, 1: 0.34, 3: 0.82 },
-  basic2027: { price: 3.865, 1: 0.34, 3: 0.82 },
-  special: { price: 15.848, 1: 0.14, 3: 0.33 },
-  powerful: { price: 2.01, 1: 0.58, 3: 1.4 },
-};
 
 function showTaxes() {
   const { elements } = $('#tariff-form');
@@ -557,25 +614,31 @@ function showConnection() {
 }
 
 // Only the amounts are saved, so find the plan and the connection that match them
+function findPlan({ grid_price: price, grid_fee: fee }) {
+  const same = (a, b) => Math.abs(a - b) < 0.001;
+  for (const [name, plan] of Object.entries(plans)) {
+    for (const phases of ['1', '3']) {
+      const amperes = [...$('#amperes').options].find(({ value }) => same(plan.price, price) && same(plan[phases] * Number(value), fee));
+      if (amperes) return { name, phases, amperes: amperes.value };
+    }
+  }
+  return null;
+}
+
 function selectPlan() {
   const { elements } = $('#tariff-form');
-  const [price, fee] = [Number(elements.grid_price.value), Number(elements.grid_fee.value)];
-  const same = (a, b) => Math.abs(a - b) < 0.001;
-  $('#plan').value = '';
-  Object.entries(PLANS).filter(([, plan]) => same(plan.price, price)).forEach(([name, plan]) => {
-    [...$('#phases').options].forEach((phases) => [...$('#amperes').options].forEach((amperes) => {
-      if (!same(plan[phases.value] * Number(amperes.value), fee)) return;
-      $('#plan').value = name;
-      phases.selected = true;
-      amperes.selected = true;
-    }));
-  });
+  const found = findPlan({ grid_price: Number(elements.grid_price.value), grid_fee: Number(elements.grid_fee.value) });
+  $('#plan').value = found?.name ?? '';
+  if (found) {
+    $('#phases').value = found.phases;
+    $('#amperes').value = found.amperes;
+  }
   showConnection();
 }
 
 function fillPlan() {
   showConnection();
-  const plan = PLANS[$('#plan').value];
+  const plan = plans[$('#plan').value];
   if (!plan) return;
   const { elements } = $('#tariff-form');
   elements.grid_price.value = plan.price;
@@ -664,7 +727,7 @@ function showPage() {
 }
 
 function showOptions() {
-  localStorage.setItem('edisplay', JSON.stringify({ meter: state.meter, type: state.type, price: state.price }));
+  localStorage.setItem('edisplay', JSON.stringify({ meter: state.meter, type: state.type, price: state.price, connections: state.connections }));
   $$('.chart-type button').forEach((button) => button.setAttribute('aria-pressed', button.value === state.type));
   $$('.show-price').forEach((input) => { input.checked = state.price; });
 }
@@ -683,6 +746,13 @@ $('#next').addEventListener('click', () => state.date && step(1));
 $('#date').addEventListener('change', (event) => { if (event.target.value) { state.date = event.target.value; showDashboard(); } });
 $('#resolution').addEventListener('change', showDashboard);
 
+$('#grid-connection').append(...['1', '3'].flatMap((phases) => [...$('#amperes').options].map(({ value }) => element('option', { value: `${phases}-${value}` }, `${phases} phase${phases === '3' ? 's' : ''}, ${value} A`))));
+$('#grid-connection').addEventListener('change', (event) => {
+  if (event.target.value) state.connections[state.meter] = event.target.value;
+  else delete state.connections[state.meter];
+  showOptions();
+  showCosts();
+});
 $$('#costs-from, #costs-to').forEach((select) => select.addEventListener('change', (event) => {
   if ($('#costs-from').value > $('#costs-to').value) $$('#costs-from, #costs-to').forEach((other) => { other.value = event.target.value; });
   showCosts();
@@ -715,6 +785,7 @@ window.addEventListener('resize', () => $$('.chart').forEach((node) => echarts.g
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', redraw);
 
 attempt(async () => {
+  plans = await api('plans');
   await loadMeters();
   showOptions();
   showPage();
