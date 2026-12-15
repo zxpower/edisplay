@@ -1,0 +1,13 @@
+services:
+  edisplay:
+    build: .
+    restart: unless-stopped
+    ports:
+      # There is no login, so the port is available only on this computer
+      - "127.0.0.1:${EDISPLAY_PORT:-8090}:8000"
+    volumes:
+      - data:/data
+      - ${EDISPLAY_FILES:-../st/data}:/import:ro
+
+volumes:
+  data:

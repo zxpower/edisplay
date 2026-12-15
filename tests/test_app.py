@@ -1,0 +1,254 @@
+"""
+Tests of the import, prices, queries and API
+"""
+
+import json
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import cli, db, importer, prices, queries
+from app.main import app
+
+TODAY = date(2026, 12, 16)
+
+
+def make_file(day, minutes, value=1.0, sent=0.5, count=None):
+    """Create the content of a file in the format of the scraper."""
+    start, end = db.day_start(day), db.day_start(day + timedelta(days=1))
+    ends = list(range(start + minutes * 60, end + 1, minutes * 60))[:count]
+    items = lambda number: [{
+        'data': datetime.fromtimestamp(t, timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+        'value': number
+    } for t in ends]
+    return json.dumps(items(value) if sent is None else {'A+': items(value), 'A-': items(sent)})
+
+
+@pytest.fixture(name='env', autouse=True)
+def fixture_env(tmp_path, monkeypatch):
+    """Use a temporary database and directory and fixed prices."""
+    monkeypatch.setenv('EDISPLAY_DB', str(tmp_path / 'db' / 'test.db'))
+    monkeypatch.setenv('EDISPLAY_IMPORT', str(tmp_path / 'import'))
+    calls = []
+
+    def fetch(start, end):
+        calls.append((start, end))
+        return [(t, 100.0) for t in range(start, end, 900)]
+    monkeypatch.setattr(prices, '_fetch', fetch)
+    db.init()
+    (tmp_path / 'import').mkdir()
+    return {'import': tmp_path / 'import', 'calls': calls}
+
+
+def load(*files, meter='m1'):
+    """Import files given as (name, content)."""
+    result = importer.import_files((meter, name, lambda c=content: c) for name, content in files)
+    assert not result['errors'], result
+    return result
+
+
+def series(first, last, group, meter='m1', today=TODAY):
+    """Get a series."""
+    with db.connect() as conn:
+        return queries.get_series(conn, meter, date.fromisoformat(first),
+                                  date.fromisoformat(last), group, today)
+
+
+def test_day_is_not_shifted_and_import_is_repeatable():
+    for _ in range(2):
+        load(('2026-12-01-15min.json', make_file(date(2026, 12, 1), 15)))
+    data = series('2026-12-01', '2026-12-01', '15min')
+    assert len(data['buckets']) == 96
+    assert data['buckets'][0]['time'] == '2026-12-01T00:00'
+    assert data['totals']['consumed'] == 96 and data['totals']['sent'] == 48
+    assert all(bucket['complete'] for bucket in data['buckets']) and not data['missing']
+    assert series('2026-11-30', '2026-11-30', 'day')['totals']['consumed'] is None
+    assert series('2026-12-02', '2026-12-02', 'day')['totals']['consumed'] is None
+
+
+def test_reimport_replaces_values():
+    load(('2026-12-01.json', make_file(date(2026, 12, 1), 60, count=10)))
+    assert series('2026-12-01', '2026-12-01', 'day')['missing'] == [
+        {'from': date(2026, 12, 1), 'to': date(2026, 12, 1), 'hours': 10, 'expected': 24}]
+    load(('2026-12-01.json', make_file(date(2026, 12, 1), 60, value=2)))
+    data = series('2026-12-01', '2026-12-01', 'day')
+    assert data['totals']['consumed'] == 48 and not data['missing']
+
+
+def test_hourly_and_quarters_are_not_counted_twice():
+    day = date(2026, 12, 1)
+    load(('2026-12-01.json', make_file(day, 60, value=4, sent=2)),
+         ('2026-12-01-15min.json', make_file(day, 15)))
+    assert series('2026-12-01', '2026-12-01', 'day')['totals']['consumed'] == 96
+    # Incomplete hours use the hourly reading
+    load(('2026-12-02.json', make_file(date(2026, 12, 2), 60, value=4, sent=2)),
+         ('2026-12-02-15min.json', make_file(date(2026, 12, 2), 15, count=42)))
+    data = series('2026-12-02', '2026-12-02', '15min')
+    assert data['totals']['consumed'] == 96 and data['totals']['sent'] == 48
+    assert data['group'] == 'hour' and data['hourly_only'] and not data['missing']
+
+
+@pytest.mark.parametrize('day,hours', [(date(2026, 3, 29), 23), (date(2026, 10, 25), 25)])
+def test_clock_changes(day, hours):
+    load((f'{day}.json', make_file(day, 60)), (f'{day}-15min.json', make_file(day, 15)))
+    data = series(str(day), str(day), '15min')
+    assert len(data['buckets']) == hours * 4 == data['totals']['consumed']
+    assert not data['missing'] and all(bucket['complete'] for bucket in data['buckets'])
+    with db.connect() as conn:
+        profile = queries.get_profile(conn, 'm1', day, day, 'hour')['buckets']
+    assert [bucket['periods'] for bucket in profile][3] == {23: 0, 25: 2}[hours]
+
+
+def test_missing_days_are_merged_and_unfinished_ignored():
+    load(('2026-12-05.json', make_file(date(2026, 12, 5), 60, sent=None)))
+    data = series('2026-12-01', '2026-12-31', 'day')
+    assert [(str(m['from']), str(m['to']), m['hours'], m['expected']) for m in data['missing']] == [
+        ('2026-12-01', '2026-12-04', 0, 96), ('2026-12-06', '2026-12-15', 0, 240)]
+    assert data['totals']['sent'] is None
+    assert [bucket['complete'] for bucket in data['buckets']] == \
+        [day == 5 or day >= 16 for day in range(1, 32)]
+
+
+def test_groups():
+    load(*((f'2026-{month:02}-15.json', make_file(date(2026, month, 15), 60))
+           for month in (1, 2, 12)))
+    year = series('2026-01-01', '2026-12-31', 'month')
+    assert len(year['buckets']) == 12 and year['buckets'][11]['consumed'] == 24
+    assert len(series('2025-11-20', '2027-02-03', 'month')['buckets']) == 16
+    assert len(series('2025-11-20', '2027-02-03', 'year')['buckets']) == 3
+    with pytest.raises(queries.QueryError):
+        series('2020-01-01', '2026-01-01', '15min')
+
+
+def test_costs(env):
+    load(('2026-12-01-15min.json', make_file(date(2026, 12, 1), 15)),
+         ('2026-12-02.json', make_file(date(2026, 12, 2), 60)))
+    assert series('2026-12-01', '2026-12-02', 'day')['totals']['unpriced_hours'] == 48
+    assert prices.update_prices() == 192 and len(env['calls']) == 1
+    assert prices.update_prices() == 0 and len(env['calls']) == 1
+    totals = series('2026-12-01', '2026-12-02', 'day')['totals']
+    assert totals['cost'] == pytest.approx(12) and totals['sent_value'] == pytest.approx(6)
+    assert totals['paid_price'] == pytest.approx(100) and totals['unpriced_hours'] == 0
+
+
+def test_hourly_prices_before_the_change(monkeypatch):
+    monkeypatch.undo()
+    switch = prices.QUARTERS_SINCE
+    items = [{'timestamp': switch - 3600, 'price': 5}, {'timestamp': switch, 'price': 7}]
+
+    class Response:
+        """Response of the API"""
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            """Read the body."""
+            return json.dumps({'data': {'lv': items}})
+    monkeypatch.setattr(prices.urllib.request, 'urlopen', lambda *_, **__: Response())
+    assert prices._fetch(switch - 3600, switch + 900) == [
+        (switch - 3600, 5), (switch - 2700, 5), (switch - 1800, 5), (switch - 900, 5), (switch, 7)]
+
+
+def test_weekday_profile():
+    load(*((f'2026-12-{day:02}.json', make_file(date(2026, 12, day), 60, value=day))
+           for day in (7, 14)), ('2026-12-08.json', make_file(date(2026, 12, 8), 60, count=5)))
+    with db.connect() as conn:
+        args = conn, 'm1', date(2026, 12, 1), date(2026, 12, 31)
+        week = queries.get_profile(*args, 'weekday')['buckets']
+        mondays = queries.get_profile(*args, 'hour', [0])['buckets']
+    assert week[0]['periods'] == 2 and week[0]['consumed'] == pytest.approx(10.5 * 24)
+    assert week[1]['periods'] == 0 and week[1]['consumed'] is None
+    assert mondays[3]['consumed'] == pytest.approx(10.5) and mondays[3]['periods'] == 2
+
+
+@pytest.mark.parametrize('name,content', [
+    ('data.json', '[]'),
+    ('2026-12-01.json', 'x'),
+    ('2026-12-01.json', '{"A-": []}'),
+    ('2026-12-01.json', '[{"data": "2026-12-01 10:00:00", "value": "1"}]'),
+    ('2026-12-01.json', '[{"data": "2026-12-01 10:00:00", "value": NaN}]'),
+    ('2026-12-02.json', make_file(date(2026, 12, 1), 60)),
+    ('2026-12-01.json', make_file(date(2026, 12, 1), 15)),
+    ('2026-12-01-15min.json', make_file(date(2026, 12, 1), 60)),
+])
+def test_wrong_files_are_rejected(name, content):
+    result = importer.import_files([('m1', name, lambda: content)])
+    assert len(result['errors']) == 1 and result['readings'] == 0
+
+
+def test_null_values_are_missing():
+    items = json.loads(make_file(date(2026, 12, 1), 60, sent=None))
+    items[3]['value'] = None
+    load(('2026-12-01.json', json.dumps(items)))
+    assert series('2026-12-01', '2026-12-01', 'day')['missing'][0]['hours'] == 23
+
+
+def test_sql_is_read_only():
+    load(('2026-12-01-15min.json', make_file(date(2026, 12, 1), 15)))
+    result = queries.run_sql('SELECT time, time_utc, consumed_kwh FROM data ORDER BY time LIMIT 1')
+    assert result['rows'] == [['2026-12-01 00:00', '2026-11-30 22:00', 1.0]]
+    assert queries.run_sql('WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n '
+                           'LIMIT 20000) SELECT x FROM n')['truncated']
+    for query in ('DELETE FROM readings', 'DROP TABLE meters', 'PRAGMA user_version = 1',
+                  "ATTACH '/tmp/x.db' AS x", 'SELECT 1; SELECT 2', "SELECT load_extension('x')",
+                  "VACUUM INTO '/tmp/y.db'", 'CREATE TABLE x (y)', 'SELEC', '-- nothing'):
+        with pytest.raises(queries.QueryError):
+            queries.run_sql(query)
+    assert queries.run_sql('SELECT count(*) FROM readings')['rows'] == [[192]]
+
+
+def test_sql_time_limit(monkeypatch):
+    monkeypatch.setattr(queries, 'MAX_SQL_SECONDS', 0.2)
+    with pytest.raises(queries.QueryError, match='longer than'):
+        queries.run_sql('WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n) '
+                        'SELECT max(x) FROM n')
+
+
+def test_api(env):
+    for meter in ('m1', 'm2'):
+        (env['import'] / meter).mkdir()
+        (env['import'] / meter / '2026-12-01.json').write_text(make_file(date(2026, 12, 1), 60))
+    (env['import'] / '2026-12-01.json').write_text('[]')
+
+    with TestClient(app, base_url='http://localhost:8090') as client:
+        result = client.post('/api/import').json()
+        assert result['files'] == 2 and result['meters'] == ['m1', 'm2'] and result['prices'] == 96
+        assert len(result['errors']) == 1
+        assert client.put('/api/meters/m1', json={'name': ' Home '}).json()[0]['name'] == 'Home'
+        assert client.put('/api/meters/x', json={'name': 'x'}).status_code == 404
+        client.post('/api/import')
+        assert client.get('/api/meters').json()[0] == {
+            'id': 'm1', 'name': 'Home', 'first': '2026-12-01', 'last': '2026-12-01'}
+
+        files = [('files', ('2026-12-02.json', make_file(date(2026, 12, 2), 60)))]
+        assert client.post('/api/upload', data={'meter': 'm3'}, files=files).json()['files'] == 1
+        assert client.post('/api/upload', data={'meter': '../x'}, files=files).json()['errors']
+
+        params = {'meter': 'm3', 'first': '2026-12-02', 'last': '2026-12-02'}
+        assert client.get('/api/series', params=params | {'group': 'hour'}).json()[
+            'totals']['consumed'] == 24
+        assert client.get('/api/profile', params=params | {'by': 'hour', 'weekday': [2]}).json()[
+            'buckets'][0]['periods'] == 1
+        assert client.post('/api/sql', json={'query': 'SELECT 1 AS a'}).json()['columns'] == ['a']
+        assert client.post('/api/sql', json={'query': 'DROP TABLE x'}).status_code == 400
+
+        evil = {'Origin': 'http://evil.example'}
+        assert client.post('/api/import', headers=evil).status_code == 403
+        assert client.post('/api/import', headers={'Origin': 'http://localhost:8090'}).is_success
+        assert client.get('/api/meters', headers={'Host': 'evil.example'}).status_code == 400
+
+
+def test_import_without_prices(env, monkeypatch, capsys):
+    def fail(*_):
+        raise prices.PriceError('Prices could not be retrieved')
+    monkeypatch.setattr(prices, '_fetch', fail)
+    (env['import'] / 'm1').mkdir()
+    (env['import'] / 'm1' / '2026-12-01.json').write_text(make_file(date(2026, 12, 1), 60))
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert 'Prices could not be retrieved' in capsys.readouterr().err
+    assert series('2026-12-01', '2026-12-01', 'day')['totals']['consumed'] == 24

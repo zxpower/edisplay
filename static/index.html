@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>edisplay</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M9 1 3 9h4l-1 6 6-8H8z' fill='%23257de0'/></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>edisplay</h1>
+    <nav>
+      <a href="#dashboard">Dashboard</a>
+      <a href="#custom">Custom view</a>
+      <a href="#sql">SQL</a>
+      <a href="#settings">Settings</a>
+    </nav>
+  </header>
+  <p id="error" role="alert" hidden></p>
+
+  <main>
+    <section id="dashboard">
+      <div class="filters">
+        <label>Meter <select class="meter"></select></label>
+        <div class="switch" role="group" aria-label="Period" id="period">
+          <button value="day">Day</button><button value="month">Month</button><button value="year">Year</button>
+        </div>
+        <div class="stepper">
+          <button id="previous" aria-label="Previous">‹</button>
+          <input type="date" id="date" aria-label="Date">
+          <button id="next" aria-label="Next">›</button>
+        </div>
+        <label id="resolution-label">Detail
+          <select id="resolution"><option value="15min">15 minutes</option><option value="hour">Hour</option></select>
+        </label>
+        <div class="switch chart-type" role="group" aria-label="Chart type">
+          <button value="bar">Bar</button><button value="line">Line</button>
+        </div>
+        <label class="check"><input type="checkbox" class="show-price"> Price</label>
+      </div>
+      <h2 id="dashboard-title"></h2>
+      <div class="result" id="dashboard-result"></div>
+    </section>
+
+    <section id="custom" hidden>
+      <form class="filters" id="custom-form">
+        <label>Meter <select class="meter"></select></label>
+        <label>From <input type="date" id="from" required></label>
+        <label>To <input type="date" id="to" required></label>
+        <label>Show
+          <select id="group">
+            <optgroup label="Each">
+              <option value="15min">15 minutes</option>
+              <option value="hour">Hour</option>
+              <option value="day" selected>Day</option>
+              <option value="month">Month</option>
+              <option value="year">Year</option>
+            </optgroup>
+            <optgroup label="Average">
+              <option value="profile-hour">By hour of the day</option>
+              <option value="profile-weekday">By weekday</option>
+            </optgroup>
+          </select>
+        </label>
+        <label id="weekday-label" hidden>Days
+          <select id="weekdays">
+            <option value="">All</option><option value="0,1,2,3,4">Workdays</option><option value="5,6">Weekends</option>
+            <option value="0">Mondays</option><option value="1">Tuesdays</option><option value="2">Wednesdays</option>
+            <option value="3">Thursdays</option><option value="4">Fridays</option><option value="5">Saturdays</option>
+            <option value="6">Sundays</option>
+          </select>
+        </label>
+        <div class="switch chart-type" role="group" aria-label="Chart type">
+          <button type="button" value="bar">Bar</button><button type="button" value="line">Line</button>
+        </div>
+        <label class="check"><input type="checkbox" class="show-price"> Price</label>
+        <button class="primary">Show</button>
+      </form>
+      <div class="result" id="custom-result"></div>
+    </section>
+
+    <section id="sql" hidden>
+      <form id="sql-form" class="card">
+        <label>Example <select id="sql-examples"><option value="">Choose…</option></select></label>
+        <textarea id="sql-query" rows="9" spellcheck="false" aria-label="SQL query"></textarea>
+        <div class="filters">
+          <button class="primary">Run</button>
+          <button type="button" id="sql-csv" disabled>Download CSV</button>
+          <span id="sql-status" class="muted" role="status"></span>
+        </div>
+        <details>
+          <summary>Available data</summary>
+          <p>Queries are read-only. The <code>data</code> view has everything in a readable form:</p>
+          <p><code>meter</code>, <code>name</code>, <code>time</code> (Latvia), <code>time_utc</code>, <code>minutes</code>,
+            <code>consumed_kwh</code>, <code>sent_kwh</code>, <code>price_eur_mwh</code>, <code>cost_eur</code>, <code>sent_value_eur</code></p>
+          <p><code>time</code> is the start of the interval. The tables are <code>meters</code>, <code>readings</code>,
+            <code>energy</code> and <code>prices</code>. To avoid counting the same energy twice, use <code>energy</code>
+            or <code>data</code> instead of <code>readings</code>, which has both hourly and 15 minute readings.</p>
+        </details>
+      </form>
+      <div class="table-wrap" id="sql-result"></div>
+    </section>
+
+    <section id="settings" hidden>
+      <div class="card">
+        <h2>Import</h2>
+        <p>Import all files from the mounted directory. Readings that are already imported are updated.</p>
+        <button class="primary" id="import">Import</button>
+      </div>
+      <form class="card" id="upload-form">
+        <h2>Upload files</h2>
+        <p>File names must look like <code>2026-11-01.json</code> or <code>2026-11-01-15min.json</code>.</p>
+        <div class="filters">
+          <label>Meter number <input name="meter" list="meter-ids" required maxlength="64" pattern="[A-Za-z0-9_\-]+"></label>
+          <datalist id="meter-ids"></datalist>
+          <label>Files <input type="file" name="files" accept=".json" multiple required></label>
+          <button class="primary">Upload</button>
+        </div>
+      </form>
+      <div class="card" id="import-result" role="status" hidden></div>
+      <div class="card">
+        <h2>Meters</h2>
+        <div id="meters"></div>
+      </div>
+    </section>
+  </main>
+  <script src="vendor/echarts.min.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
