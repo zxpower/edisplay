@@ -12,6 +12,7 @@
     <h1>edisplay</h1>
     <nav>
       <a href="#dashboard">Dashboard</a>
+      <a href="#costs">Costs</a>
       <a href="#custom">Custom view</a>
       <a href="#sql">SQL</a>
       <a href="#settings">Settings</a>
@@ -41,6 +42,16 @@
       </div>
       <h2 id="dashboard-title"></h2>
       <div class="result" id="dashboard-result"></div>
+      <div id="dashboard-costs"></div>
+    </section>
+
+    <section id="costs" hidden>
+      <div class="filters">
+        <label>Meter <select class="meter"></select></label>
+        <label>From <select id="costs-from"></select></label>
+        <label>To <select id="costs-to"></select></label>
+      </div>
+      <div class="result" id="costs-result"></div>
     </section>
 
     <section id="custom" hidden>
@@ -122,6 +133,70 @@
       <div class="card">
         <h2>Meters</h2>
         <div id="meters"></div>
+      </div>
+      <div class="card">
+        <h2>Prices</h2>
+        <p>Used to compare a fixed price with Nord Pool. When a price or a grid fee changes, add a new entry with the date
+          from which it is valid.</p>
+        <div class="filters"><label>Meter <select class="meter"></select></label></div>
+        <div class="table-wrap" id="tariffs"></div>
+        <form id="tariff-form">
+          <h2>Add or change</h2>
+          <p class="muted">Enter all prices <strong>without VAT</strong>. The amount with VAT is shown below each field.</p>
+          <fieldset class="fields">
+            <legend>Contract</legend>
+            <label>Valid from <input type="date" name="valid_from" required></label>
+            <label>Current contract
+              <select name="contract"><option value="fixed">Fixed price</option><option value="dynamic">Nord Pool price</option></select>
+            </label>
+            <label>VAT, % <input type="number" name="vat" min="0" max="100" step="any" value="21" required></label>
+          </fieldset>
+          <fieldset class="fields">
+            <legend>Fixed price offer</legend>
+            <label>Price, ct/kWh <input type="number" name="fixed_price" min="0" max="1000" step="any"><small></small></label>
+            <label>Supplier fee, € per month <input type="number" name="fixed_fee" min="0" step="any" value="0" required><small></small></label>
+            <label>Balancing capacity fee
+              <select name="fixed_balancing"><option value="true">Charged separately</option><option value="false">Included in the price</option></select>
+            </label>
+          </fieldset>
+          <fieldset class="fields">
+            <legend>Nord Pool offer</legend>
+            <label>Supplier markup, ct/kWh <input type="number" name="markup" min="-100" max="1000" step="any" value="0" required><small></small></label>
+            <label>Supplier fee, € per month <input type="number" name="dynamic_fee" min="0" step="any" value="0" required><small></small></label>
+            <label>Balancing capacity fee
+              <select name="dynamic_balancing"><option value="true">Charged separately</option><option value="false">Included in the price</option></select>
+            </label>
+          </fieldset>
+          <fieldset class="fields">
+            <legend>Grid fees of Sadales tīkls</legend>
+            <label>Fill in from plan
+              <select id="plan"><option value="">Enter manually</option><option value="basic">Pamata, until 2026</option><option value="basic2027">Pamata, from 2027</option><option value="special">Speciālais</option><option value="powerful">Jaudīgais, from 2027</option></select>
+            </label>
+            <label class="connection">Connection
+              <select id="phases"><option value="1">1 phase</option><option value="3">3 phases</option></select>
+            </label>
+            <label class="connection">Amperes
+              <select id="amperes"><option>16</option><option>20</option><option>25</option><option>32</option><option>40</option><option>50</option><option>63</option></select>
+            </label>
+            <label>Delivery, ct/kWh <input type="number" name="grid_price" min="0" max="1000" step="any" value="0" required><small></small></label>
+            <label>Capacity fee, € per month <input type="number" name="grid_fee" min="0" step="any" value="0" required><small></small></label>
+          </fieldset>
+          <p class="muted">Check the values on your bill. Before 2026 households with 16–25 A on the Pamata plan had a lower capacity
+            fee because of state support.</p>
+          <button class="primary">Save</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2>Balancing capacity fee</h2>
+        <p>The fee for each consumed kWh (“balansēšanas jaudas uzturēšanas maksa”) changes every month and is the same for all meters.
+          It is published by <a href="https://www.ast.lv/lv/content/regulesanas-sistemas-nebalansa-un-balansesanas-jaudas-uzturesanas-cenas" target="_blank" rel="noreferrer">AST</a>
+          two months ahead, so new months have to be added here. Use the value from your bill if it is different.</p>
+        <form class="filters" id="balancing-form">
+          <label>Month <input type="month" name="month" required pattern="20[0-9]{2}-[0-9]{2}" placeholder="2027-03"></label>
+          <label>ct/kWh without VAT <input type="number" name="price" min="-100" max="100" step="any" required></label>
+          <button class="primary">Save</button>
+        </form>
+        <details><summary>Saved values</summary><div class="table-wrap narrow" id="balancing"></div></details>
       </div>
     </section>
   </main>

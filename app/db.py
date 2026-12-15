@@ -49,6 +49,30 @@ CREATE TABLE IF NOT EXISTS prices (
     price REAL NOT NULL
 );
 
+-- Prices in ct/kWh and fees in EUR per month without VAT, valid until the next tariff
+CREATE TABLE IF NOT EXISTS tariffs (
+    meter TEXT NOT NULL REFERENCES meters (id),
+    valid_from TEXT NOT NULL,
+    contract TEXT NOT NULL CHECK (contract IN ('fixed', 'dynamic')),
+    fixed_price REAL,
+    fixed_fee REAL NOT NULL,
+    markup REAL NOT NULL,
+    dynamic_fee REAL NOT NULL,
+    grid_price REAL NOT NULL,
+    grid_fee REAL NOT NULL,
+    vat REAL NOT NULL,
+    -- 1 if the supplier charges the balancing capacity fee in addition to the price
+    fixed_balancing INTEGER NOT NULL DEFAULT 1,
+    dynamic_balancing INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (meter, valid_from)
+) WITHOUT ROWID;
+
+-- Balancing capacity fee for the consumed electricity, ct/kWh without VAT
+CREATE TABLE IF NOT EXISTS balancing (
+    month TEXT PRIMARY KEY,
+    price REAL NOT NULL
+);
+
 CREATE VIEW IF NOT EXISTS energy_priced AS
 SELECT e.*, (
     SELECT avg(p.price) FROM prices p WHERE p.start >= e.start AND p.start < e.start + e.interval
@@ -71,6 +95,16 @@ SELECT
 FROM energy_priced e
 JOIN meters m ON m.id = e.meter;
 """
+
+# Portfolio volume component of "balansēšanas jaudas uzturēšanas maksa", published by AST two
+# months ahead. The fee was introduced in July 2025.
+BALANCING_SINCE = '2025-07'
+BALANCING = {
+    **{f'2025-{month:02}': 0.3 for month in range(7, 13)},
+    '2026-01': 0.274, '2026-02': 0.266, '2026-03': 0.266, '2026-04': 0.27, '2026-05': 0.264,
+    '2026-06': 0.387, '2026-07': 0.247, '2026-08': 0.122, '2026-09': 0.169, '2026-10': 0.201,
+    '2026-11': 0.169, '2026-12': 0.216, '2027-01': 0.081, '2027-02': 0.013
+}
 
 
 def db_path():
@@ -99,6 +133,12 @@ def init():
     db_path().parent.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
+        columns = {row['name'] for row in conn.execute('PRAGMA table_info(tariffs)')}
+        for column in ('fixed_balancing', 'dynamic_balancing'):
+            if column not in columns:
+                conn.execute(f'ALTER TABLE tariffs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 1')
+        # Values changed by the user are kept
+        conn.executemany('INSERT OR IGNORE INTO balancing VALUES (?, ?)', BALANCING.items())
 
 
 def day_start(day: date):

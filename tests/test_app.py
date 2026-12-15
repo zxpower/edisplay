@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from app import cli, db, importer, prices, queries
+from app import cli, costs, db, importer, prices, queries
 from app.main import app
 
 TODAY = date(2026, 12, 16)
@@ -252,3 +252,115 @@ def test_import_without_prices(env, monkeypatch, capsys):
         cli.main()
     assert 'Prices could not be retrieved' in capsys.readouterr().err
     assert series('2026-12-01', '2026-12-01', 'day')['totals']['consumed'] == 24
+
+
+TARIFF = {'contract': 'fixed', 'fixed_price': 12.0, 'fixed_fee': 3.1, 'markup': 1.0,
+          'dynamic_fee': 1.55, 'grid_price': 4.0, 'grid_fee': 31.0, 'vat': 21,
+          'fixed_balancing': False, 'dynamic_balancing': False}
+
+
+def get_costs(first, last, *tariffs, today=TODAY):
+    """Compare the costs using tariffs given as (valid from, changes)."""
+    with db.connect() as conn:
+        for valid_from, changes in tariffs:
+            costs.save_tariff(conn, 'm1', date.fromisoformat(valid_from), TARIFF | changes)
+        return costs.get_costs(conn, 'm1', date.fromisoformat(first),
+                               date.fromisoformat(last), today)
+
+
+def test_costs_of_a_full_month():
+    load(*((f'2026-10-{day:02}.json', make_file(date(2026, 10, day), 60)) for day in range(1, 32)))
+    prices.update_prices()
+    result = get_costs('2026-10-01', '2026-10-31', ('2026-01-01', {}))
+    month, = result['months']
+    hours = 31 * 24 + 1
+    assert month['complete'] and result['contract'] == 'fixed' and month['consumed'] == hours
+    fixed, dynamic = month['fixed'], month['dynamic']
+    assert fixed['energy'] == pytest.approx(hours * 0.12) and fixed['fee'] == pytest.approx(3.1)
+    # Price 100 EUR/MWh is 10 ct/kWh, with the markup 11 ct/kWh
+    assert dynamic['energy'] == pytest.approx(hours * 0.11) and dynamic['fee'] == pytest.approx(1.55)
+    assert fixed['grid'] == dynamic['grid'] == pytest.approx(hours * 0.04 + 31)
+    assert fixed['total'] == pytest.approx((hours * 0.16 + 34.1) * 1.21)
+    assert month['difference'] == pytest.approx(-(hours * 0.01 + 1.55) * 1.21)
+    assert dynamic['price'] == pytest.approx(11)
+    assert result['totals']['fixed'] == pytest.approx(fixed)
+
+
+def test_costs_when_the_tariff_changes():
+    load(*((f'2026-12-{day:02}.json', make_file(date(2026, 12, day), 60)) for day in (1, 2, 3)))
+    prices.update_prices()
+    result = get_costs('2026-12-01', '2026-12-31', ('2026-12-02', {'vat': 0}),
+                       ('2026-12-03', {'fixed_price': 20, 'vat': 0, 'fixed_fee': 0}))
+    month, = result['months']
+    assert result['days_without_tariff'] == 1 and month['consumed'] == 48
+    assert month['fixed']['energy'] == pytest.approx(24 * 0.12 + 24 * 0.2)
+    assert month['fixed']['fee'] == pytest.approx(0.1) and month['fixed']['grid'] == \
+        pytest.approx(48 * 0.04 + 2)
+    assert not month['complete'] and month['fixed']['vat'] == 0
+
+
+def test_costs_without_fixed_price_or_tariff():
+    load(('2026-12-01.json', make_file(date(2026, 12, 1), 60)))
+    assert get_costs('2026-12-01', '2026-12-31')['totals'] is None
+    result = get_costs('2026-12-01', '2026-12-31', ('2026-12-01', {}))
+    assert result['totals'] is None and result['unpriced_hours'] == 24
+    prices.update_prices()
+    result = get_costs('2026-12-01', '2026-12-31',
+                       ('2026-12-01', {'contract': 'dynamic', 'fixed_price': None}))
+    assert result['totals']['fixed'] is None and result['totals']['difference'] is None
+    assert result['totals']['dynamic']['total'] > 0
+
+
+def test_tariff_api():
+    load(('2026-12-01.json', make_file(date(2026, 12, 1), 60)))
+    prices.update_prices()
+    with TestClient(app, base_url='http://localhost') as client:
+        url = '/api/meters/m1/tariffs/2026-12-01'
+        assert client.put(url, json=TARIFF).json() == [TARIFF | {'valid_from': '2026-12-01'}]
+        assert len(client.put(url, json=TARIFF | {'fixed_price': 9}).json()) == 1
+        assert client.put('/api/meters/x/tariffs/2026-12-01', json=TARIFF).status_code == 404
+        for wrong in ({'fixed_price': None}, {'vat': -1}, {'contract': 'x'}):
+            assert client.put(url, json=TARIFF | wrong).status_code == 422
+        params = {'meter': 'm1', 'first': '2026-11-30', 'last': '2026-12-01'}
+        buckets = client.get('/api/series', params=params | {'group': 'day'}).json()['buckets']
+        assert [bucket['fixed_price'] for bucket in buckets] == [None, 9]
+        assert client.get('/api/costs', params=params).json()['totals']['consumed'] == 24
+        assert client.delete(url).json() == []
+
+
+def test_balancing_fee():
+    load(*((f'{day}.json', make_file(day, 60))
+           for day in (date(2025, 6, 1), date(2026, 6, 1), date(2026, 12, 1), date(2027, 3, 1))))
+    prices.update_prices()
+    result = get_costs('2025-01-01', '2027-03-31', ('2025-01-01', {'dynamic_balancing': True}),
+                       today=date(2027, 4, 1))
+    assert [month['dynamic']['balancing'] for month in result['months']] == pytest.approx(
+        [0, 24 * 0.00387, 24 * 0.00216, 0])
+    assert result['totals']['fixed']['balancing'] == 0
+    assert result['months_without_balancing'] == ['2027-03']
+    june = result['months'][1]
+    assert june['dynamic']['total'] == pytest.approx(
+        (24 * (0.11 + 0.04 + 0.00387) + (1.55 + 31) / 30) * 1.21)
+
+
+def test_balancing_api_and_restart():
+    with TestClient(app, base_url='http://localhost') as client:
+        assert client.put('/api/balancing/2027-03', json={'price': 0.5}).json()['2027-03'] == 0.5
+        client.put('/api/balancing/2026-12', json={'price': 0.25})
+        for month in ('2027-13', '2027', 'x'):
+            assert client.put(f'/api/balancing/{month}', json={'price': 1}).status_code == 422
+    db.init()
+    with db.connect() as conn:
+        assert costs.get_balancing(conn)['2026-12'] == 0.25
+
+
+def test_upgrade_of_tariffs():
+    load(('2026-12-01.json', make_file(date(2026, 12, 1), 60)))
+    with db.connect() as conn:
+        costs.save_tariff(conn, 'm1', date(2026, 12, 1), TARIFF)
+        conn.execute('ALTER TABLE tariffs DROP COLUMN fixed_balancing')
+        conn.execute('ALTER TABLE tariffs DROP COLUMN dynamic_balancing')
+    db.init()
+    with db.connect() as conn:
+        tariff, = costs.get_tariffs(conn, 'm1')
+    assert tariff['fixed_price'] == 12 and tariff['fixed_balancing'] is True

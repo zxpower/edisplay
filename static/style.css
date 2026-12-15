@@ -1,14 +1,14 @@
 :root {
   color-scheme: light;
   --page: #f9f9f9; --surface: #ffffff; --text: #191919; --muted: #666666; --grid: #e7e7e7;
-  --consumed: #257de0; --sent: #f47230; --price: #00b894; --missing: rgba(102, 102, 102, .13);
+  --consumed: #257de0; --sent: #f47230; --price: #00b894; --fixed: #f2a600; --missing: rgba(102, 102, 102, .13);
   --accent: #2370cd; --critical: #dc3c3d;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
     --page: #0b0b0b; --surface: #191919; --text: #efefef; --muted: #9c9c9c; --grid: #303030;
-    --consumed: #338ced; --sent: #e76624; --price: #00a888; --missing: rgba(156, 156, 156, .16);
+    --consumed: #338ced; --sent: #e76624; --price: #00a888; --fixed: #d28e05; --missing: rgba(156, 156, 156, .16);
     --accent: #2370cd;
   }
 }
@@ -52,6 +52,14 @@ table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nu
 th, td { text-align: left; padding: 6px 12px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
 th { position: sticky; top: 0; background: var(--surface); color: var(--muted); font-weight: 600; }
 .number { text-align: right; }
+tfoot td { font-weight: 600; border-bottom: 0; }
+.narrow table { width: auto; min-width: min(560px, 100%); }
+.headline { font-size: 17px; margin: 0 0 12px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px 24px; border: 0; padding: 0; margin: 0 0 16px; }
+.fields legend { font-weight: 600; padding: 0 0 8px; }
+.fields label { display: grid; gap: 4px; align-items: start; align-content: start; }
+.fields small { min-height: 1.4em; }
+.actions { display: flex; gap: 8px; justify-content: flex-end; }
 textarea { width: 100%; margin-top: 12px; font: 14px/1.5 ui-monospace, monospace; resize: vertical; }
 code { font: 13px ui-monospace, monospace; background: var(--page); padding: 1px 5px; border-radius: 4px; }
 summary { cursor: pointer; }
@@ -63,3 +71,4 @@ summary { cursor: pointer; }
 .tip-key { width: 12px; height: 2px; }
 .tip-value { font-weight: 600; }
 .tip-label { color: var(--muted); }
+#tariff-form { margin-top: 24px; }

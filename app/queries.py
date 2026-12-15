@@ -39,7 +39,7 @@ def get_meters(conn):
     } for row in rows]
 
 
-def _get_rows(conn, meter, first, last):
+def get_rows(conn, meter, first, last):
     """Get the readings between two dates, including the last one."""
     if first > last:
         raise QueryError('The first date must not be after the last date')
@@ -108,7 +108,7 @@ def _multiply(energy, price):
     return None if energy is None else energy * price / 1000
 
 
-def _get_covered(rows):
+def get_covered(rows):
     """
     Get the covered seconds of each day. If a day has readings of the energy sent to the
     grid, only the intervals with both readings are counted.
@@ -125,7 +125,7 @@ def _get_covered(rows):
     return covered
 
 
-def _get_missing(covered, first, last, today):
+def get_missing(covered, first, last, today):
     """
     Get the finished days without all readings, days without any readings are merged
 
@@ -154,7 +154,7 @@ def get_series(conn, meter, first, last, group, today=None):
     :param group: one of GROUPS
     """
     today = today or datetime.now(TIME_ZONE).date()
-    rows = _get_rows(conn, meter, first, last)
+    rows = get_rows(conn, meter, first, last)
 
     # Hourly readings can not be split
     hourly_only = group == '15min' and any(row['interval'] == 3600 for row in rows)
@@ -187,7 +187,7 @@ def get_series(conn, meter, first, last, group, today=None):
                           if totals.priced_consumed else None,
             'unpriced_hours': (totals.seconds - totals.priced_seconds) / 3600
         },
-        'missing': _get_missing(_get_covered(rows), first, last, today)
+        'missing': get_missing(get_covered(rows), first, last, today)
     }
 
 
@@ -199,8 +199,8 @@ def get_profile(conn, meter, first, last, by, weekdays=None):
     :param by: hour or weekday
     :param weekdays: included weekdays, 0 is Monday
     """
-    rows = _get_rows(conn, meter, first, last)
-    covered = _get_covered(rows)
+    rows = get_rows(conn, meter, first, last)
+    covered = get_covered(rows)
 
     periods = defaultdict(Sums)
     for row in rows:

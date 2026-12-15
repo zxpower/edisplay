@@ -2,21 +2,21 @@
 Web application
 """
 
+import pathlib
 from contextlib import asynccontextmanager
 from datetime import date
-from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import db, importer, prices, queries
+from . import costs, db, importer, prices, queries
 
-STATIC = Path(__file__).parent.parent / 'static'
+STATIC = pathlib.Path(__file__).parent.parent / 'static'
 
 
 @asynccontextmanager
@@ -62,6 +62,32 @@ class MeterName(BaseModel):
     name: str = Field(max_length=100)
 
 
+class Tariff(BaseModel):
+    """Prices in ct/kWh and fees in EUR per month without VAT"""
+    contract: Literal['fixed', 'dynamic']
+    fixed_price: float | None = Field(None, ge=0, le=1000, allow_inf_nan=False)
+    fixed_fee: float = Field(0, ge=0, le=10000, allow_inf_nan=False)
+    markup: float = Field(0, ge=-100, le=1000, allow_inf_nan=False)
+    dynamic_fee: float = Field(0, ge=0, le=10000, allow_inf_nan=False)
+    grid_price: float = Field(0, ge=0, le=1000, allow_inf_nan=False)
+    grid_fee: float = Field(0, ge=0, le=10000, allow_inf_nan=False)
+    vat: float = Field(21, ge=0, le=100, allow_inf_nan=False)
+    fixed_balancing: bool = True
+    dynamic_balancing: bool = True
+
+    @model_validator(mode='after')
+    def check_price(self):
+        """A fixed price contract must have a price."""
+        if self.contract == 'fixed' and self.fixed_price is None:
+            raise ValueError('The fixed price is not set')
+        return self
+
+
+class Balancing(BaseModel):
+    """Balancing capacity fee of a month, ct/kWh without VAT"""
+    price: float = Field(ge=-100, le=100, allow_inf_nan=False)
+
+
 class SqlQuery(BaseModel):
     """SQL query"""
     query: str = Field(min_length=1, max_length=20000)
@@ -93,12 +119,70 @@ def rename_meter(meter: str, body: MeterName):
         return queries.get_meters(conn)
 
 
+def _check_meter(conn, meter):
+    if not conn.execute('SELECT 1 FROM meters WHERE id = ?', (meter,)).fetchone():
+        raise HTTPException(404, 'Meter not found')
+
+
+@app.get('/api/meters/{meter}/tariffs')
+def tariffs(meter: str):
+    """Get the tariffs of a meter."""
+    with db.connect() as conn:
+        return costs.get_tariffs(conn, meter)
+
+
+@app.put('/api/meters/{meter}/tariffs/{valid_from}')
+def save_tariff(meter: str, valid_from: date, body: Tariff):
+    """Add or replace a tariff."""
+    with db.connect() as conn:
+        _check_meter(conn, meter)
+        costs.save_tariff(conn, meter, valid_from, body.model_dump())
+        return costs.get_tariffs(conn, meter)
+
+
+@app.delete('/api/meters/{meter}/tariffs/{valid_from}')
+def delete_tariff(meter: str, valid_from: date):
+    """Delete a tariff."""
+    with db.connect() as conn:
+        conn.execute('DELETE FROM tariffs WHERE meter = ? AND valid_from = ?',
+                     (meter, valid_from.isoformat()))
+        return costs.get_tariffs(conn, meter)
+
+
+@app.get('/api/balancing')
+def balancing():
+    """Get the balancing capacity fees."""
+    with db.connect() as conn:
+        return costs.get_balancing(conn)
+
+
+@app.put('/api/balancing/{month}')
+def save_balancing(month: Annotated[str, Path(pattern=r'^20\d{2}-(0[1-9]|1[0-2])$')],
+                   body: Balancing):
+    """Add or change the balancing capacity fee of a month."""
+    with db.connect() as conn:
+        conn.execute('INSERT OR REPLACE INTO balancing VALUES (?, ?)', (month, body.price))
+        return costs.get_balancing(conn)
+
+
+@app.get('/api/costs')
+def compare_costs(meter: str, first: date, last: date):
+    """Compare the fixed and the Nord Pool price."""
+    with db.connect() as conn:
+        return costs.get_costs(conn, meter, first, last)
+
+
 @app.get('/api/series')
 def series(meter: str, first: date, last: date,
            group: Literal['15min', 'hour', 'day', 'month', 'year']):
     """Get the data for a chart."""
     with db.connect() as conn:
-        return queries.get_series(conn, meter, first, last, group)
+        result = queries.get_series(conn, meter, first, last, group)
+        meter_tariffs = costs.get_tariffs(conn, meter)
+        for bucket in result['buckets']:
+            tariff = costs.find_tariff(meter_tariffs, date.fromisoformat(bucket['time'][:10]))
+            bucket['fixed_price'] = tariff and tariff['fixed_price']
+        return result
 
 
 @app.get('/api/profile')
@@ -129,7 +213,7 @@ def import_directory():
 def upload(meter: Annotated[str, Form()], files: Annotated[list[UploadFile], File()]):
     """Import uploaded files."""
     return _with_prices(importer.import_files(
-        (meter.strip(), Path(file.filename or '').name, file.file.read) for file in files
+        (meter.strip(), pathlib.Path(file.filename or '').name, file.file.read) for file in files
     ))
 
 

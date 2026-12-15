@@ -60,7 +60,8 @@ async function api(path, options = {}) {
   const response = await fetch(`/api/${path}`, options);
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(typeof body.detail === 'string' ? body.detail : `The request failed (${response.status})`);
+    const detail = Array.isArray(body.detail) ? body.detail.map((item) => item.msg).join(', ') : body.detail;
+    throw new Error(detail || `The request failed (${response.status})`);
   }
   return body;
 }
@@ -87,12 +88,13 @@ function download(name, columns, rows) {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
-function table(columns, rows) {
+function table(columns, rows, footer) {
   const isNumber = columns.map((_, i) => rows.some((row) => typeof row[i] === 'number' || row[i]?.number));
   const cell = (tag, value, i) => element(tag, { className: isNumber[i] ? 'number' : '' }, value?.number ?? String(value ?? '–'));
   return element('table', {},
     element('thead', {}, element('tr', {}, ...columns.map((value, i) => cell('th', value, i)))),
-    element('tbody', {}, ...rows.map((row) => element('tr', {}, ...row.map((value, i) => cell('td', value, i))))));
+    element('tbody', {}, ...rows.map((row) => element('tr', {}, ...row.map((value, i) => cell('td', value, i))))),
+    ...(footer ? [element('tfoot', {}, element('tr', {}, ...footer.map((value, i) => cell('td', value, i))))] : []));
 }
 
 // Charts
@@ -145,6 +147,14 @@ function drawChart(node, data, labels) {
     });
   }
 
+  const hasFixed = withPrice && buckets.some((bucket) => bucket.fixed_price != null);
+  if (hasFixed) {
+    series.push({
+      name: 'Fixed price', type: 'line', step: 'middle', xAxisIndex: 1, yAxisIndex: 1, color: color('fixed'),
+      data: buckets.map((b) => b.fixed_price), lineStyle: { width: 2 }, showSymbol: buckets.length === 1, symbol: 'circle', symbolSize: 8,
+    });
+  }
+
   const xAxis = (gridIndex, visible) => ({
     type: 'category', gridIndex, data: labels, axisTick: { show: false }, axisLine: { onZero: visible === 'line', lineStyle: { color: color('grid') } },
     axisLabel: { show: visible !== 'line', color: color('muted'), hideOverlap: true },
@@ -163,6 +173,7 @@ function drawChart(node, data, labels) {
       element('span', { className: 'tip-value' }, value), element('span', { className: 'tip-label' }, name));
     const rows = [row('consumed', `${number(bucket.consumed, 3)} kWh`, 'consumed')];
     if (hasSent) rows.push(row('sent to grid', `${number(bucket.sent, 3)} kWh`, 'sent'));
+    if (hasFixed && bucket.fixed_price !== null) rows.push(row('fixed price', `${number(bucket.fixed_price)} ct/kWh`, 'fixed'));
     if (bucket.price !== null) {
       rows.push(row('Nord Pool price', `${number(cents(bucket.price))} ct/kWh`, 'price'), row('cost', `${number(bucket.cost, 3)} €`));
       if (hasSent) rows.push(row('value of sent', `${number(bucket.sent_value, 3)} €`));
@@ -206,7 +217,7 @@ function tiles(totals) {
   const net = totals.consumed === null ? null : totals.consumed - (totals.sent ?? 0);
   return element('div', { className: 'tiles' },
     tile('Consumed', totals.consumed, 'kWh'), tile('Sent to grid', totals.sent, 'kWh'), tile('Net from grid', net, 'kWh'),
-    tile('Cost at market price', totals.cost, '€'), tile('Value of sent', totals.sent_value, '€'),
+    tile('Cost at Nord Pool price', totals.cost, '€'), tile('Value of sent', totals.sent_value, '€'),
     tile('Weighted average price', cents(totals.paid_price), 'ct/kWh'));
 }
 
@@ -247,13 +258,13 @@ function render(result, data, name) {
   result.redraw();
 }
 
-async function load(result, path, parameters, name) {
+async function load(result, path, parameters, name, show = render) {
   const request = Symbol('request');
   result.request = request;
   result.classList.add('loading');
   try {
     const data = await api(`${path}?${new URLSearchParams(parameters)}`);
-    if (result.request === request) render(result, data, name);
+    if (result.request === request) show(result, data, name);
   } finally {
     if (result.request === request) result.classList.remove('loading');
   }
@@ -286,6 +297,7 @@ function step(direction) {
 function showDashboard() {
   const result = $('#dashboard-result');
   $('#dashboard-title').hidden = !state.meter;
+  $('#dashboard-costs').hidden = !state.meter;
   if (!state.meter || !state.date) {
     result.replaceChildren(element('p', { className: 'card' }, 'There are no readings yet. ', element('a', { href: '#settings' }, 'Import them in Settings.')));
     return;
@@ -298,7 +310,148 @@ function showDashboard() {
   const title = { day: { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }, month: { month: 'long', year: 'numeric' }, year: { year: 'numeric' } };
   $('#dashboard-title').textContent = formatDate(first, title[state.period]);
   const group = { day: $('#resolution').value, month: 'day', year: 'month' }[state.period];
-  attempt(() => load(result, 'series', { meter: state.meter, first, last, group }, `electricity-${first}-${last}`));
+  attempt(() => Promise.all([
+    load(result, 'series', { meter: state.meter, first, last, group }, `electricity-${first}-${last}`),
+    load($('#dashboard-costs'), 'costs', { meter: state.meter, first, last }, '', renderDashboardCosts),
+  ]));
+}
+
+// Costs
+
+const money = (value) => ({ number: number(value) });
+const signed = (value) => ({ number: value === null || value === undefined ? '–' : `${value >= 0.005 ? '+' : ''}${number(value)}` });
+
+function describeDifference({ contract, totals }) {
+  if (!totals.fixed) return 'Add a fixed price in Settings to compare it with Nord Pool.';
+  const amount = `${number(Math.abs(totals.difference))} €`;
+  if (Math.abs(totals.difference) < 0.005) return 'Both prices cost the same.';
+  const dynamicCheaper = totals.difference < 0;
+  if (contract === 'fixed') return `With Nord Pool you would have paid ${amount} ${dynamicCheaper ? 'less' : 'more'} than with your fixed price.`;
+  return `With the fixed price you would have paid ${amount} ${dynamicCheaper ? 'more' : 'less'} than with Nord Pool.`;
+}
+
+function costTable({ fixed, dynamic }) {
+  const row = (name, key) => [name, money(fixed?.[key]), money(dynamic[key]), signed(fixed && dynamic[key] - fixed[key])];
+  return element('div', { className: 'table-wrap narrow' }, table(['€', 'Fixed price', 'Nord Pool', 'Difference'], [
+    row('Electricity', 'energy'), row('Supplier monthly fee', 'fee'), row('Balancing capacity fee', 'balancing'), row('Grid fees', 'grid'), row('VAT', 'vat'),
+  ], row('Total', 'total')));
+}
+
+function costNotes(data) {
+  const note = (text) => element('p', { className: 'note' }, text);
+  return [
+    ...(data.unpriced_hours ? [note(`${number(data.unpriced_hours, 0)} hours without a Nord Pool price are not included.`)] : []),
+    ...(data.days_without_tariff ? [note(`${data.days_without_tariff} days before the first entry in Prices are not included.`)] : []),
+    ...(data.months_without_balancing.length ? [note(`The balancing capacity fee is not entered for ${data.months_without_balancing.join(', ')}, so it is not included. Add it in Settings.`)] : []),
+  ];
+}
+
+const noTariff = () => element('p', { className: 'card' }, 'To see the total costs and compare a fixed price with Nord Pool, ',
+  element('a', { href: '#settings' }, 'enter the prices in Settings.'));
+
+function renderDashboardCosts(node, data) {
+  node.replaceChildren();
+  if (!data.totals) {
+    if (data.days_without_tariff) node.append(noTariff());
+    return;
+  }
+  node.append(element('div', { className: 'card' }, element('h2', {}, 'Total costs'),
+    element('p', { className: 'headline' }, describeDifference(data)), ...costNotes(data), costTable(data.totals)));
+}
+
+function drawCosts(node, data) {
+  const color = (name) => getComputedStyle(document.documentElement).getPropertyValue(`--${name}`).trim();
+  const labels = data.months.map(({ month }) => formatDate(`${month}-01`, { month: 'short', year: 'numeric' }));
+  const bars = (name, variable, key) => ({
+    name, type: 'bar', color: color(variable), barMaxWidth: 24, barGap: '10%', itemStyle: { borderRadius: [4, 4, 0, 0] },
+    data: data.months.map((month) => month[key]?.total ?? null),
+  });
+  const series = [bars('Nord Pool', 'price', 'dynamic')];
+  if (data.months.some((month) => month.fixed)) series.unshift(bars('Fixed price', 'fixed', 'fixed'));
+  const tooltip = (items) => {
+    const month = data.months[items[0].dataIndex];
+    const row = (name, value, variable) => element('div', { className: 'tip-row' },
+      element('span', { className: 'tip-key', style: variable ? `background: var(--${variable})` : '' }),
+      element('span', { className: 'tip-value' }, value), element('span', { className: 'tip-label' }, name));
+    return element('div', { className: 'tip' }, element('div', { className: 'tip-title' }, `${labels[items[0].dataIndex]}${month.complete ? '' : ' (incomplete)'}`),
+      ...(month.fixed ? [row('fixed price', `${number(month.fixed.total)} €`, 'fixed')] : []), row('Nord Pool', `${number(month.dynamic.total)} €`, 'price'),
+      ...(month.fixed ? [row('difference', `${signed(month.difference).number} €`)] : []));
+  };
+  const chart = echarts.getInstanceByDom(node) || echarts.init(node);
+  chart.resize();
+  chart.setOption({
+    animation: false, aria: { enabled: true }, textStyle: { fontFamily: 'system-ui, sans-serif' },
+    legend: { top: 0, left: 0, textStyle: { color: color('muted') }, itemHeight: 10, selectedMode: false },
+    grid: { left: 56, right: 16, top: 64, bottom: 32 },
+    xAxis: { type: 'category', data: labels, axisTick: { show: false }, axisLine: { lineStyle: { color: color('grid') } }, axisLabel: { color: color('muted'), hideOverlap: true } },
+    yAxis: {
+      type: 'value', name: '€ with VAT', nameGap: 12, nameTextStyle: { color: color('muted'), align: 'left' },
+      axisLabel: { color: color('muted'), formatter: (value) => value.toLocaleString('en-GB') }, splitLine: { lineStyle: { color: color('grid') } },
+    },
+    tooltip: {
+      trigger: 'axis', formatter: tooltip, confine: true, backgroundColor: color('surface'), borderColor: color('grid'), textStyle: { color: color('text') },
+      axisPointer: { type: 'shadow', shadowStyle: { color: color('missing') } },
+    },
+    series,
+  }, true);
+}
+
+function renderCosts(result, data, name) {
+  result.replaceChildren();
+  if (!data.totals) {
+    result.append(data.days_without_tariff ? noTariff() : element('p', { className: 'card' }, 'There are no readings with prices for this period.'));
+    return;
+  }
+  const incomplete = data.months.filter((month) => !month.complete);
+  const chart = element('div', { className: 'chart' });
+  const monthName = ({ month }) => formatDate(`${month}-01`, { month: 'long', year: 'numeric' });
+  const columns = ['Month', 'Consumed, kWh', 'Fixed price, €', 'Nord Pool, €', 'Difference, €', 'Average fixed, ct/kWh', 'Average Nord Pool, ct/kWh'];
+  const values = (item) => [item.consumed, item.fixed?.total ?? null, item.dynamic.total, item.difference, item.fixed?.price ?? null, item.dynamic.price];
+  const cells = (item) => values(item).map((value, i) => (i === 3 ? signed(value) : money(value)));
+  const csv = element('button', { type: 'button' }, 'Download CSV');
+  csv.addEventListener('click', () => download(`${name}.csv`, [...columns, 'Complete'],
+    data.months.map((month) => [month.month, ...values(month), month.complete ? 'yes' : 'no'])));
+
+  result.append(
+    element('p', { className: 'headline' }, describeDifference(data)), ...costNotes(data),
+    ...(incomplete.length ? [element('p', { className: 'note' }, `Not all readings are available for ${incomplete.map(monthName).join(', ')}, so their costs are too low.`)] : []),
+    element('div', { className: 'chart-card' }, chart),
+    element('div', { className: 'card' }, element('h2', {}, 'Months'),
+      element('div', { className: 'table-wrap' }, table(columns, data.months.map((month) => [`${monthName(month)}${month.complete ? '' : ' ⚠'}`, ...cells(month)]), ['Total', ...cells(data.totals)])),
+      element('p', { className: 'muted' }, 'Costs include the supplier, balancing and grid fees and VAT. Average prices are without VAT and fees, Nord Pool includes the supplier markup and is weighted by your consumption. A positive difference means that Nord Pool is more expensive. Electricity sent to the grid is not included.'),
+      csv),
+    element('div', { className: 'card' }, element('h2', {}, 'Total costs'), costTable(data.totals)));
+  result.redraw = () => drawCosts(chart, data);
+  result.redraw();
+}
+
+function fillCostMonths() {
+  const meter = meters.find(({ id }) => id === state.meter);
+  const months = [];
+  if (meter?.first) {
+    for (let day = toDate(`${meter.first.slice(0, 7)}-01`); toText(day) <= meter.last; day.setUTCMonth(day.getUTCMonth() + 1)) months.push(toText(day).slice(0, 7));
+  }
+  const fill = (select, preferred) => {
+    const previous = select.value;
+    select.replaceChildren(...months.map((month) => element('option', { value: month }, formatDate(`${month}-01`, { month: 'short', year: 'numeric' }))));
+    select.value = months.includes(previous) && select.meter === state.meter ? previous : preferred ?? '';
+    select.meter = state.meter;
+  };
+  fill($('#costs-from'), months.at(-12) ?? months[0]);
+  fill($('#costs-to'), months.at(-1));
+}
+
+function showCosts() {
+  const result = $('#costs-result');
+  fillCostMonths();
+  const [from, to] = [$('#costs-from').value, $('#costs-to').value];
+  if (!from) {
+    result.replaceChildren(element('p', { className: 'card' }, 'There are no readings yet.'));
+    return;
+  }
+  const end = toDate(`${to}-01`);
+  end.setUTCMonth(end.getUTCMonth() + 1, 0);
+  attempt(() => load(result, 'costs', { meter: state.meter, first: `${from}-01`, last: toText(end) }, `costs-${from}-${to}`, renderCosts));
 }
 
 // Custom view
@@ -356,6 +509,7 @@ async function runImport(button, path, options) {
   try {
     showImportResult(await api(path, { method: 'POST', ...options }));
     await loadMeters();
+    await loadTariffs();
   } finally {
     button.disabled = false;
     button.textContent = text;
@@ -380,6 +534,105 @@ function showMeters() {
   $('#meters').replaceChildren(...(rows.length ? rows : [element('p', { className: 'muted' }, 'Meters are added when their readings are imported.')]));
 }
 
+// Values without VAT: ct/kWh and EUR per month for each ampere of a connection with 1 or 3 phases
+const PLANS = {
+  basic: { price: 3.962, 1: 0.34, 3: 0.82 },
+  basic2027: { price: 3.865, 1: 0.34, 3: 0.82 },
+  special: { price: 15.848, 1: 0.14, 3: 0.33 },
+  powerful: { price: 2.01, 1: 0.58, 3: 1.4 },
+};
+
+function showTaxes() {
+  const { elements } = $('#tariff-form');
+  $$('#tariff-form small').forEach((hint) => {
+    const { value } = $('input', hint.parentElement);
+    const withTax = Number(value) * (1 + Number(elements.vat.value) / 100);
+    hint.textContent = value && Number(value) ? `${number(withTax, 3)} with VAT` : '';
+  });
+  elements.fixed_price.required = elements.contract.value === 'fixed';
+}
+
+function showConnection() {
+  $$('.connection').forEach((label) => { label.hidden = !$('#plan').value; });
+}
+
+// Only the amounts are saved, so find the plan and the connection that match them
+function selectPlan() {
+  const { elements } = $('#tariff-form');
+  const [price, fee] = [Number(elements.grid_price.value), Number(elements.grid_fee.value)];
+  const same = (a, b) => Math.abs(a - b) < 0.001;
+  $('#plan').value = '';
+  Object.entries(PLANS).filter(([, plan]) => same(plan.price, price)).forEach(([name, plan]) => {
+    [...$('#phases').options].forEach((phases) => [...$('#amperes').options].forEach((amperes) => {
+      if (!same(plan[phases.value] * Number(amperes.value), fee)) return;
+      $('#plan').value = name;
+      phases.selected = true;
+      amperes.selected = true;
+    }));
+  });
+  showConnection();
+}
+
+function fillPlan() {
+  showConnection();
+  const plan = PLANS[$('#plan').value];
+  if (!plan) return;
+  const { elements } = $('#tariff-form');
+  elements.grid_price.value = plan.price;
+  elements.grid_fee.value = Number((plan[$('#phases').value] * Number($('#amperes').value)).toFixed(2));
+  showTaxes();
+}
+
+function fillTariff(tariff) {
+  const form = $('#tariff-form');
+  form.reset();
+  Object.entries(tariff).forEach(([name, value]) => { form.elements[name].value = value ?? ''; });
+  selectPlan();
+  showTaxes();
+}
+
+function showTariffs(tariffs) {
+  const url = (tariff) => `meters/${encodeURIComponent(state.meter)}/tariffs/${tariff.valid_from}`;
+  const rows = tariffs.map((tariff) => {
+    const edit = element('button', { type: 'button' }, 'Edit');
+    edit.addEventListener('click', () => { fillTariff(tariff); $('#tariff-form').scrollIntoView(); });
+    const remove = element('button', { type: 'button' }, 'Delete');
+    remove.addEventListener('click', () => {
+      if (confirm(`Delete the prices valid from ${longDate(tariff.valid_from)}?`)) attempt(async () => showTariffs(await api(url(tariff), { method: 'DELETE' })));
+    });
+    return [longDate(tariff.valid_from), tariff.contract === 'fixed' ? 'Fixed price' : 'Nord Pool',
+      ...['fixed_price', 'fixed_fee', 'markup', 'dynamic_fee', 'grid_price', 'grid_fee'].map((name) => ({ number: number(tariff[name], name.endsWith('fee') ? 2 : 3) })),
+      { number: element('span', { className: 'actions' }, edit, remove) }];
+  });
+  $('#tariffs').replaceChildren(rows.length
+    ? table(['Valid from', 'Contract', 'Fixed, ct/kWh', 'Fixed fee, €', 'Markup, ct/kWh', 'Nord Pool fee, €', 'Grid, ct/kWh', 'Grid fee, €', ''], rows)
+    : element('p', { className: 'muted' }, 'No prices are entered for this meter.'));
+  const meter = meters.find(({ id }) => id === state.meter);
+  if (tariffs.length) fillTariff({ ...tariffs.at(-1) });
+  else fillTariff({ valid_from: meter?.first ?? '' });
+}
+
+function showBalancing(prices) {
+  $('#balancing').replaceChildren(table(['Month', 'ct/kWh'], Object.entries(prices).reverse().map(([month, price]) => [month, { number: number(price, 3) }])));
+}
+
+async function saveBalancing(form) {
+  const { month, price } = form.elements;
+  showBalancing(await api(`balancing/${encodeURIComponent(month.value)}`, { method: 'PUT', json: { price: Number(price.value) } }));
+  form.reset();
+}
+
+async function loadTariffs() {
+  $('#tariff-form button').disabled = !state.meter;
+  showTariffs(state.meter ? await api(`meters/${encodeURIComponent(state.meter)}/tariffs`) : []);
+}
+
+async function saveTariff() {
+  const { valid_from: validFrom, ...values } = Object.fromEntries(new FormData($('#tariff-form')));
+  const tariff = Object.fromEntries(Object.entries(values).map(([name, value]) => [name, name === 'contract' || name.endsWith('balancing') ? value : value === '' ? null : Number(value)]));
+  showTariffs(await api(`meters/${encodeURIComponent(state.meter)}/tariffs/${validFrom}`, { method: 'PUT', json: tariff }));
+}
+
 async function loadMeters() {
   meters = await api('meters');
   if (!meters.some((meter) => meter.id === state.meter)) state.meter = meters[0]?.id;
@@ -400,12 +653,14 @@ async function loadMeters() {
 // Navigation and events
 
 function showPage() {
-  const page = ['dashboard', 'custom', 'sql', 'settings'].find((name) => location.hash === `#${name}`) ?? 'dashboard';
+  const page = ['dashboard', 'costs', 'custom', 'sql', 'settings'].find((name) => location.hash === `#${name}`) ?? 'dashboard';
   $$('main > section').forEach((section) => { section.hidden = section.id !== page; });
   $$('nav a').forEach((link) => (link.hash === `#${page}` ? link.setAttribute('aria-current', 'page') : link.removeAttribute('aria-current')));
   showError();
   if (page === 'dashboard') showDashboard();
+  if (page === 'costs') showCosts();
   if (page === 'custom') showCustom();
+  if (page === 'settings') attempt(() => Promise.all([loadTariffs(), api('balancing').then(showBalancing)]));
 }
 
 function showOptions() {
@@ -428,6 +683,11 @@ $('#next').addEventListener('click', () => state.date && step(1));
 $('#date').addEventListener('change', (event) => { if (event.target.value) { state.date = event.target.value; showDashboard(); } });
 $('#resolution').addEventListener('change', showDashboard);
 
+$$('#costs-from, #costs-to').forEach((select) => select.addEventListener('change', (event) => {
+  if ($('#costs-from').value > $('#costs-to').value) $$('#costs-from, #costs-to').forEach((other) => { other.value = event.target.value; });
+  showCosts();
+}));
+
 $('#custom-form').addEventListener('submit', (event) => { event.preventDefault(); showCustom(); });
 $('#group').addEventListener('change', (event) => { $('#weekday-label').hidden = event.target.value !== 'profile-hour'; });
 
@@ -443,6 +703,12 @@ $('#upload-form').addEventListener('submit', (event) => {
   event.preventDefault();
   attempt(() => runImport($('button', event.target), 'upload', { body: new FormData(event.target) }));
 });
+
+$('#tariff-form').addEventListener('input', showTaxes);
+$$('#plan, #phases, #amperes').forEach((select) => select.addEventListener('change', fillPlan));
+$$('[name=grid_price], [name=grid_fee]').forEach((input) => input.addEventListener('input', selectPlan));
+$('#balancing-form').addEventListener('submit', (event) => { event.preventDefault(); attempt(() => saveBalancing(event.target)); });
+$('#tariff-form').addEventListener('submit', (event) => { event.preventDefault(); attempt(saveTariff); });
 
 window.addEventListener('hashchange', showPage);
 window.addEventListener('resize', () => $$('.chart').forEach((node) => echarts.getInstanceByDom(node)?.resize()));
