@@ -539,16 +539,75 @@ function showSuppliers() {
   attempt(() => load(result, 'offers/compare', parameters, `suppliers-${parameters.first.slice(0, 7)}-${parameters.last.slice(0, 7)}`, renderSuppliers));
 }
 
+const offerType = (offer) => (offer.schedule.length ? 'schedule' : offer.type);
+
 function describePrice(offer) {
-  if (offer.type === 'dynamic') return `Nord Pool + ${number(offer.price)}`;
-  const other = offer.schedule.slice(0, 1).map((period) => (period.type === 'dynamic' ? 'Nord Pool' : number(period.price)));
-  return [number(offer.price), ...other].join(' / ');
+  const price = (type, value) => (type === 'dynamic' ? `Nord Pool + ${number(value)}` : number(value));
+  return [price(offer.type, offer.used_price), ...new Set(offer.schedule.map((period) => price(period.type, period.price)))].join(' / ');
+}
+
+// Add a row of inputs with a button that removes it
+function addRow(list, className, ...fields) {
+  const remove = element('button', { type: 'button' }, 'Remove');
+  const row = element('div', { className: `filters ${className}` }, ...fields, remove);
+  remove.addEventListener('click', () => row.remove());
+  $('div', $(list)).append(row);
+}
+
+function rowField(label, name, value, properties = {}) {
+  return element('label', {}, label, element('input', { type: 'number', name, step: 'any', required: true, value, ...properties }));
+}
+
+function rowSelect(label, name, value, options) {
+  const select = element('select', { name }, ...Object.entries(options).map(([key, text]) => element('option', { value: key }, text)));
+  select.value = value;
+  return element('label', {}, label, select);
+}
+
+function addPeriod({ days = 'all', hours = ['', ''], type = 'fixed', price = '' } = {}) {
+  addRow('#offer-schedule', 'period',
+    rowSelect('Days', 'days', days, { all: 'Every day', work: 'Workdays', free: 'Weekends and holidays' }),
+    rowField('From hour', 'start', hours[0], { min: 0, max: 23, step: 1 }), rowField('to', 'end', hours[1], { min: 0, max: 24, step: 1 }),
+    rowSelect('Type', 'type', type, { fixed: 'Fixed price', dynamic: 'Nord Pool and markup' }), rowField('ct/kWh', 'price', price));
+}
+
+function addTier({ from = '', price = '', fee = '' } = {}) {
+  addRow('#offer-tiers', 'tier', rowField('From kWh', 'from', from, { min: 1 }), rowField('Price or markup, ct/kWh', 'price', price), rowField('Fee, €', 'fee', fee, { min: 0 }));
+}
+
+function clearOffer() {
+  const form = $('#offer-form');
+  form.offer = null;
+  $$('.rows > div', form).forEach((rows) => rows.replaceChildren());
+  $('#offer-title').textContent = 'Add an offer';
 }
 
 function fillOffer(offer) {
   const form = $('#offer-form');
-  ['supplier', 'name', 'type', 'price', 'fee', 'balancing', 'note'].forEach((name) => { form.elements[name].value = offer[name]; });
-  form.scrollIntoView({ block: 'center' });
+  form.reset();
+  ['supplier', 'name', 'type', 'price', 'fee', 'balancing', 'exit_fee', 'min_usage', 'max_usage', 'note'].forEach((name) => {
+    $(`.fields [name=${name}]`, form).value = offer[name] ?? '';
+  });
+  offer.schedule.forEach(addPeriod);
+  offer.tiers.forEach(addTier);
+  form.offer = offer;
+  $('#offer-title').textContent = `Change ${offer.supplier} ${offer.name}`;
+  $('#offer-title').scrollIntoView({ block: 'start' });
+  $('.fields [name=price]', form).focus({ preventScroll: true });
+}
+
+async function saveOffer(form) {
+  const read = (root) => Object.fromEntries($$('input, select', root).map(({ name, type, value }) => [name, type === 'number' ? (value === '' ? null : Number(value)) : value]));
+  const json = {
+    ...read($('.fields', form)),
+    schedule: $$('.period', form).map(read).map(({ start, end, ...period }) => ({ ...period, hours: [start, end] })),
+    tiers: $$('.tier', form).map(read),
+  };
+  const id = form.offer?.id;
+  await api(id ? `offers/${id}` : 'offers', { method: id ? 'PUT' : 'POST', json });
+  form.reset();
+  showSuppliers();
+  $('#suppliers').scrollIntoView();
 }
 
 function renderSuppliers(result, data, name) {
@@ -559,8 +618,8 @@ function renderSuppliers(result, data, name) {
     return;
   }
   const type = $('#offer-type').value;
-  const offers = data.offers.filter((offer) => offer.suitable && (!type || offer.type === type));
-  const unsuitable = data.offers.filter((offer) => !offer.suitable && (!type || offer.type === type));
+  const offers = data.offers.filter((offer) => offer.suitable && (!type || offerType(offer) === type));
+  const unsuitable = data.offers.filter((offer) => !offer.suitable && (!type || offerType(offer) === type));
   const note = (text) => element('p', { className: 'note' }, text);
   const label = (offer) => [offer.supplier, offer.name].filter(Boolean).join(' ');
   const best = offers[0];
@@ -583,42 +642,41 @@ function renderSuppliers(result, data, name) {
   const rows = [...offers, ...(current ? [current] : [])].sort((a, b) => a.cost - b.cost);
   const exitFee = (fee) => (fee === null ? '–' : fee ? `up to ${number(fee)}` : 'none');
   const cells = (offer) => [
-    offer.supplier, offer.name, { number: describePrice(offer) }, { number: number(offer.fee) },
+    offer.supplier, offer.name, { number: describePrice(offer) }, { number: number(offer.used_fee) },
     { number: number(offer.monthly) }, offer === current || !current ? { number: '' } : signed(offer.monthly - current.monthly),
     offer === current ? '' : exitFee(offer.exit_fee), offer.note];
   const columns = ['Supplier', 'Offer', 'Price, ct/kWh', 'Fee, €', 'Cost, €/month', 'Difference, €', 'Leaving early, €', 'Notes'];
   const list = table(columns, rows.map(cells));
-  $$('tbody tr', list).forEach((row, i) => {
-    const offer = rows[i];
-    if (offer === current) row.className = 'current';
-    if (!offer.id) return;
+  const getButtons = (offer) => {
     const change = element('button', { type: 'button' }, 'Edit');
     change.addEventListener('click', () => fillOffer(offer));
-    const remove = element('button', { type: 'button' }, 'Delete');
-    remove.addEventListener('click', () => confirm(`Delete the offer ${label(offer)}?`) && attempt(async () => {
+    if (!offer.id) return [change];
+    const remove = element('button', { type: 'button' }, offer.replaces ? 'Undo' : 'Delete');
+    remove.addEventListener('click', () => confirm(offer.replaces ? `Undo your changes of ${label(offer)}?` : `Delete the offer ${label(offer)}?`) && attempt(async () => {
       await api(`offers/${offer.id}`, { method: 'DELETE' });
+      if ($('#offer-form').offer?.id === offer.id) $('#offer-form').reset();
       showSuppliers();
     }));
-    row.cells[1].append(change, remove);
+    return [change, remove];
+  };
+  $$('tbody tr', list).forEach((row, i) => {
+    if (rows[i] === current) row.className = 'current';
+    else row.cells[1].append(...getButtons(rows[i]));
   });
   const csv = element('button', { type: 'button' }, 'Download CSV');
   csv.addEventListener('click', () => download(`${name}.csv`, ['Supplier', 'Offer', 'Type', 'Price or markup, ct/kWh', 'Fee, EUR/month', 'Cost, EUR/month', 'Cost of period, EUR', 'Notes'],
-    rows.map((offer) => [offer.supplier, offer.name, OFFER_TYPES[offer.type], offer.price, offer.fee, offer.monthly, offer.cost, offer.note])));
+    rows.map((offer) => [offer.supplier, offer.name, OFFER_TYPES[offerType(offer)], offer.used_price, offer.used_fee, offer.monthly, offer.cost, offer.note])));
 
   result.append(element('div', { className: 'card' },
     element('h2', {}, 'Offers'),
     element('div', { className: 'table-wrap offers' }, list),
     element('p', { className: 'muted' }, `Costs of ${number(consumed, 0)} kWh (${number(usage, 0)} kWh per month) with VAT, the monthly fee and the balancing capacity fee. Grid fees are not included, because they are the same with all suppliers. Fixed prices are the ones offered now, Nord Pool prices are from the selected months and can be different in the future.`),
-    ...(unsuitable.length ? [element('p', { className: 'muted' }, `Not shown, because they are for a different consumption: ${unsuitable.map((offer) => `${label(offer)} (${offer.min_usage ? `from ${offer.min_usage}` : `up to ${offer.max_usage}`} kWh per month)`).join(', ')}.`)] : []),
+    ...(unsuitable.length ? [element('p', { className: 'muted offers' }, 'Not shown, because they are for a different consumption: ', ...unsuitable.flatMap((offer, i) => {
+      const limits = [offer.min_usage !== null && `from ${offer.min_usage}`, offer.max_usage !== null && `up to ${offer.max_usage}`].filter(Boolean).join(' ');
+      return [`${i ? ', ' : ''}${label(offer)} (${limits} kWh per month)`, ...getButtons(offer)];
+    }), '.')] : []),
     element('p', { className: 'muted' }, 'The included offers are from ', element('a', { href: 'https://www.energija24.lv/', target: '_blank', rel: 'noreferrer' }, 'energija24.lv'), ` on ${longDate(data.offers_date)}. Check the price and the terms with the supplier before signing, and the fee for leaving your current contract.`),
     csv));
-}
-
-async function saveOffer(form) {
-  const values = Object.fromEntries(new FormData(form));
-  await api('offers', { method: 'POST', json: { ...values, price: Number(values.price), fee: Number(values.fee) } });
-  form.reset();
-  showSuppliers();
 }
 
 // Custom view
@@ -865,6 +923,9 @@ $('#grid-connection').addEventListener('change', (event) => {
   }));
 });
 $('#offer-type').addEventListener('change', showSuppliers);
+$('#offer-form').addEventListener('reset', clearOffer);
+$('#offer-schedule > button').addEventListener('click', () => addPeriod());
+$('#offer-tiers > button').addEventListener('click', () => addTier());
 $('#offer-form').addEventListener('submit', (event) => { event.preventDefault(); attempt(() => saveOffer(event.target)); });
 
 $('#custom-form').addEventListener('submit', (event) => { event.preventDefault(); showCustom(); });

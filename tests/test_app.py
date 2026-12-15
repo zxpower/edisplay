@@ -470,7 +470,9 @@ def test_offer_tiers_and_incomplete_month():
     prices.update_prices()
     _, found = compare_offers()
     assert found['Elektrum Dinamiskais']['cost'] == pytest.approx(30 * (0.121 + 0.01498) + 2 / 2)
-    assert found['Elektrum Dinamiskais']['monthly'] == pytest.approx(60 * (0.121 + 0.01498) + 2)
+    offer = found['Elektrum Dinamiskais']
+    assert offer['monthly'] == pytest.approx(60 * (0.121 + 0.01498) + 2)
+    assert (offer['used_price'], offer['used_fee']) == (1.498, 2)
 
 
 def test_free_days():
@@ -502,3 +504,56 @@ def test_current_contract_and_own_offers():
         assert client.delete(f"/api/offers/{saved['id']}").json() == []
         assert client.delete('/api/offers/99').status_code == 404
     assert 'Virši Dinamiskā elektrība' in compare_offers()[1]
+
+
+def test_change_included_offers():
+    load_month(2026, 6, 720)
+    prices.update_prices()
+    before, _ = compare_offers()
+    fields = ('supplier', 'name', 'type', 'price', 'fee', 'balancing', 'note', 'exit_fee',
+              'min_usage', 'max_usage', 'tiers', 'schedule')
+    with TestClient(app, base_url='http://localhost') as client:
+        # Each included offer can be saved without changing the result
+        for offer in offers.OFFERS:
+            response = client.post('/api/offers', json={name: offer[name] for name in fields})
+            assert response.status_code == 200, offer
+        after, found = compare_offers()
+        same = fields + ('cost', 'suitable', 'used_price', 'used_fee')
+        key = lambda offer: (offer['supplier'], offer['name'])
+        clean = lambda result: json.loads(json.dumps(
+            [{name: offer[name] for name in same} for offer in sorted(result['offers'], key=key)]))
+        assert clean(after) == clean(before)
+        assert all(offer['replaces'] for offer in after['offers'])
+
+        night = found['Ignitis Naksnīgais']
+        values = {name: night[name] for name in fields} | {'name': 'Night'}
+        values['schedule'] = [{'days': 'all', 'hours': [22, 6], 'type': 'fixed', 'price': 5}]
+        assert client.put(f"/api/offers/{night['id']}", json=values).status_code == 200
+        _, found = compare_offers()
+        assert len(found) == len(offers.OFFERS) + 1
+        assert found['Ignitis Night']['cost'] == pytest.approx(
+            240 * 0.05 + 480 * 0.173 + 2 + 720 * 0.00387 * 1.21)
+        assert 'id' not in found['Ignitis Naksnīgais'] and not found['Ignitis Night']['replaces']
+
+        taken = values | {'supplier': 'Virši', 'name': 'Dinamiskā elektrība'}
+        assert client.put(f"/api/offers/{night['id']}", json=taken).status_code == 400
+        assert client.put('/api/offers/999', json=values | {'name': 'x'}).status_code == 404
+        tier = {'from': 50, 'price': 1, 'fee': 1}
+        for wrong in ({'min_usage': 5, 'max_usage': 1}, {'tiers': [tier, tier]}, {'name': ' '},
+                      {'schedule': [values['schedule'][0] | {'hours': [5, 5]}]},
+                      {'schedule': [values['schedule'][0] | {'hours': [5, 25]}]}):
+            assert client.post('/api/offers', json=values | wrong).status_code == 422, wrong
+
+
+def test_upgrade_of_offers():
+    with db.connect() as conn:
+        conn.execute('DROP TABLE offers')
+        conn.execute("CREATE TABLE offers (id INTEGER PRIMARY KEY, supplier TEXT NOT NULL COLLATE "
+                     "NOCASE, name TEXT NOT NULL COLLATE NOCASE, type TEXT NOT NULL CHECK (type IN "
+                     "('fixed', 'dynamic')), price REAL NOT NULL, fee REAL NOT NULL, balancing "
+                     "INTEGER NOT NULL, note TEXT NOT NULL, UNIQUE (supplier, name))")
+        conn.execute("INSERT INTO offers VALUES (1, 'A', 'B', 'fixed', 10, 1, 1, '')")
+    db.init()
+    with db.connect() as conn:
+        offer, = offers.get_own_offers(conn)
+    assert (offer['price'], offer['tiers'], offer['schedule'], offer['exit_fee']) == (10, [], [], None)

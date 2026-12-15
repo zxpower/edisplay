@@ -88,6 +88,28 @@ class Balancing(BaseModel):
     price: float = Field(ge=-100, le=100, allow_inf_nan=False)
 
 
+class Period(BaseModel):
+    """Hours with another price, the last hour is not included"""
+    days: Literal['all', 'work', 'free']
+    hours: tuple[Annotated[int, Field(ge=0, le=23)], Annotated[int, Field(ge=0, le=24)]]
+    type: Literal['fixed', 'dynamic']
+    price: float = Field(ge=-100, le=1000, allow_inf_nan=False)
+
+    @model_validator(mode='after')
+    def check_hours(self):
+        """The period must not be empty."""
+        if self.hours[0] == self.hours[1]:
+            raise ValueError('The hours must be different')
+        return self
+
+
+class Tier(BaseModel):
+    """Prices valid from a monthly consumption in kWh"""
+    usage: float = Field(alias='from', gt=0, le=1000000, allow_inf_nan=False)
+    price: float = Field(ge=-100, le=1000, allow_inf_nan=False)
+    fee: float = Field(ge=0, le=10000, allow_inf_nan=False)
+
+
 class Offer(BaseModel):
     """Offer of a supplier, ct/kWh and EUR per month with VAT"""
     supplier: str = Field(min_length=1, max_length=100)
@@ -97,6 +119,24 @@ class Offer(BaseModel):
     fee: float = Field(0, ge=0, le=10000, allow_inf_nan=False)
     balancing: bool = True
     note: str = Field('', max_length=500)
+    exit_fee: float | None = Field(None, ge=0, le=100000, allow_inf_nan=False)
+    min_usage: float | None = Field(None, ge=0, le=1000000, allow_inf_nan=False)
+    max_usage: float | None = Field(None, ge=0, le=1000000, allow_inf_nan=False)
+    tiers: list[Tier] = Field([], max_length=20)
+    schedule: list[Period] = Field([], max_length=20)
+
+    @model_validator(mode='after')
+    def check_values(self):
+        """Check the names and limits and sort the tiers."""
+        self.supplier, self.name = self.supplier.strip(), self.name.strip()
+        if not self.supplier or not self.name:
+            raise ValueError('The supplier and the name are required')
+        if None not in (self.min_usage, self.max_usage) and self.min_usage > self.max_usage:
+            raise ValueError('The minimum consumption is higher than the maximum')
+        if len({tier.usage for tier in self.tiers}) < len(self.tiers):
+            raise ValueError('Prices by consumption must start from different values')
+        self.tiers.sort(key=lambda tier: tier.usage)
+        return self
 
 
 class SqlQuery(BaseModel):
@@ -201,11 +241,16 @@ def compare_offers(meter: str, first: date, last: date):
 def save_offer(body: Offer):
     """Add an own offer or replace the one with the same supplier and name."""
     with db.connect() as conn:
-        conn.execute(
-            'INSERT OR REPLACE INTO offers (supplier, name, type, price, fee, balancing, note) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (body.supplier.strip(), body.name.strip(), body.type, body.price, body.fee,
-             body.balancing, body.note.strip()))
+        offers.save_own_offer(conn, body.model_dump(by_alias=True))
+        return offers.get_own_offers(conn)
+
+
+@app.put('/api/offers/{offer}')
+def change_offer(offer: int, body: Offer):
+    """Change an own offer."""
+    with db.connect() as conn:
+        if not offers.save_own_offer(conn, body.model_dump(by_alias=True), offer):
+            raise HTTPException(404, 'Offer not found')
         return offers.get_own_offers(conn)
 
 

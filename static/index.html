@@ -73,8 +73,8 @@
       </div>
       <div class="result" id="suppliers-result"></div>
       <div class="card">
-        <h2>Add or change an offer</h2>
-        <p class="muted">Enter the prices <strong>with VAT</strong>, as suppliers advertise them. An offer with the same supplier and name replaces the included one.</p>
+        <h2 id="offer-title">Add an offer</h2>
+        <p class="muted">Enter the prices <strong>with VAT</strong>, as suppliers advertise them. Changes of an included offer are saved as your own offer and can be undone.</p>
         <form id="offer-form">
           <div class="fields">
             <label>Supplier <input name="supplier" required maxlength="100"></label>
@@ -83,9 +83,23 @@
             <label>Price or markup, ct/kWh <input type="number" name="price" step="any" min="-100" max="1000" required></label>
             <label>Monthly fee, € <input type="number" name="fee" step="any" min="0" value="0" required></label>
             <label>Balancing capacity fee <select name="balancing"><option value="true">Charged separately</option><option value="false">Included in the price</option></select></label>
+            <label>Fee for leaving early, up to € <input type="number" name="exit_fee" step="any" min="0" placeholder="Not known"></label>
+            <label>Only from, kWh per month <input type="number" name="min_usage" step="any" min="0" placeholder="No limit"></label>
+            <label>Only up to, kWh per month <input type="number" name="max_usage" step="any" min="0" placeholder="No limit"></label>
             <label>Note <input name="note" maxlength="500"></label>
           </div>
+          <fieldset class="rows" id="offer-schedule">
+            <legend>Other price at some hours</legend>
+            <div></div>
+            <button type="button">Add hours</button>
+          </fieldset>
+          <fieldset class="rows" id="offer-tiers">
+            <legend>Other price and fee from a monthly consumption</legend>
+            <div></div>
+            <button type="button">Add consumption</button>
+          </fieldset>
           <button class="primary">Save</button>
+          <button type="reset">Clear</button>
         </form>
       </div>
     </section>

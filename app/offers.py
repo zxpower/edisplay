@@ -4,6 +4,8 @@ Comparison of the offers of electricity suppliers, based on the past consumption
 All prices in this module are in ct/kWh and EUR per month with VAT, as they are advertised.
 """
 
+import json
+import sqlite3
 from calendar import monthrange
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -11,7 +13,7 @@ from datetime import date, datetime, timedelta
 from .costs import find_tariff, get_balancing, get_tariffs
 from .db import BALANCING_SINCE, TIME_ZONE, local_date
 from .grid import DEFAULT_VAT
-from .queries import get_rows
+from .queries import QueryError, get_rows
 
 # Offers for households published on https://www.energija24.lv/
 OFFERS_DATE = '2026-12-16'
@@ -23,9 +25,10 @@ def _offer(supplier, name, kind, price, fee, balancing=True, **other):
     """
     Create an offer
 
-    :param kind: fixed, dynamic (the price is the markup) or schedule (with other prices in
-                 the periods of the schedule)
+    :param kind: fixed or dynamic, the price of a dynamic offer is the markup
     :param balancing: True if the balancing capacity fee is charged separately
+    :param other: exit_fee (None if not known), min_usage and max_usage in kWh per month,
+                  tiers and schedule with other prices
     """
     return {
         'supplier': supplier, 'name': name, 'type': kind, 'price': price, 'fee': fee,
@@ -59,17 +62,17 @@ OFFERS = [
            note='The price can change twice a year.'),
     _offer('Elektrum', 'Izdevīgais 600', 'fixed', 14.774, 3, False, min_usage=600,
            note='The price can change twice a year.'),
-    _offer('Elektrum', 'Dinamiskais', 'dynamic', 1.498, 1, False, tiers=[
-        _tier(0, 0, 2.5), _tier(50, 1.498, 2), _tier(150, 1.498, 1.5), _tier(400, 1.498, 1)
+    _offer('Elektrum', 'Dinamiskais', 'dynamic', 0, 2.5, False, tiers=[
+        _tier(50, 1.498, 2), _tier(150, 1.498, 1.5), _tier(400, 1.498, 1)
     ], note='The prices depend on the consumption of the month.'),
-    _offer('Elektrum', 'Nakts Dinamiskais', 'schedule', 14.395, 3.5, False,
+    _offer('Elektrum', 'Nakts Dinamiskais', 'fixed', 14.395, 3.5, False,
            schedule=[_period('all', (22, 7), 'dynamic', 1.498)],
            note='Nord Pool price 22–07. Its markup is not known, the one of Dinamiskais is '
                 'assumed. Available until 29 December 2026.'),
     _offer('Elementary', 'FIX, 12 months', 'fixed', 20.57, 0, exit_fee=None,
            note=UNKNOWN_BALANCING),
-    _offer('Elementary', 'Dinamiskais', 'dynamic', 1.452, 0, exit_fee=None,
-           tiers=[_tier(0, 1.452, 2.42), _tier(50, 1.452, 0)], note=UNKNOWN_BALANCING),
+    _offer('Elementary', 'Dinamiskais', 'dynamic', 1.452, 2.42, exit_fee=None,
+           tiers=[_tier(50, 1.452, 0)], note=UNKNOWN_BALANCING),
     _offer('Enefit', 'Fiksētais Zaļais, 6 months', 'fixed', 20, 2, exit_fee=18),
     _offer('Enefit', 'Fiksētais Zaļais, 12 months', 'fixed', 17.2, 2, exit_fee=36),
     _offer('Enefit', 'Fiksētais Zaļais, 18 months', 'fixed', 16.25, 2, exit_fee=54),
@@ -80,14 +83,14 @@ OFFERS = [
     _offer('Ignitis', 'Mierpilnais, 12 months', 'fixed', 14.64, 2),
     _offer('Ignitis', 'Mierpilnais, 24 months', 'fixed', 13.92, 2),
     _offer('Ignitis', 'Aktīvais', 'dynamic', 0.968, 2),
-    _offer('Ignitis', 'Naksnīgais', 'schedule', 17.3, 2,
+    _offer('Ignitis', 'Naksnīgais', 'fixed', 17.3, 2,
            schedule=[_period('all', (0, 6), 'fixed', 7.6)], note='7.60 ct every day 00–06.'),
-    _offer('Ignitis', 'Rosīgais', 'schedule', 17.3, 2,
+    _offer('Ignitis', 'Rosīgais', 'fixed', 17.3, 2,
            schedule=[_period('work', (8, 17), 'fixed', 7.6)], note='7.60 ct on workdays 08–17.'),
-    _offer('Ignitis', 'Brīvdienīgais', 'schedule', 17.3, 2,
+    _offer('Ignitis', 'Brīvdienīgais', 'fixed', 17.3, 2,
            schedule=[_period('free', (9, 18), 'fixed', 7.6)],
            note='7.60 ct on weekends and public holidays 09–18.'),
-    _offer('Ignitis', 'Mājīgais', 'schedule', 17.3, 2,
+    _offer('Ignitis', 'Mājīgais', 'fixed', 17.3, 2,
            schedule=[_period('all', (2, 6), 'fixed', 7.6), _period('all', (12, 16), 'fixed', 7.6)],
            note='7.60 ct every day 02–06 and 12–16.'),
     _offer('Tet', 'Stabilais+, 12 months', 'fixed', 18.587, 2, exit_fee=40, note=UNKNOWN_BALANCING),
@@ -125,13 +128,39 @@ def is_free_day(day):
         for moved in (day - timedelta(1), day - timedelta(2)))
 
 
+def _get_key(offer):
+    return offer['supplier'].lower(), offer['name'].lower()
+
+
 def get_own_offers(conn):
     """Get the offers added by the user."""
     return [
         _offer(row['supplier'], row['name'], row['type'], row['price'], row['fee'],
-               bool(row['balancing']), exit_fee=None, note=row['note'], id=row['id'])
+               bool(row['balancing']), id=row['id'], note=row['note'], exit_fee=row['exit_fee'],
+               min_usage=row['min_usage'], max_usage=row['max_usage'],
+               tiers=json.loads(row['tiers']), schedule=json.loads(row['schedule']))
         for row in conn.execute('SELECT * FROM offers ORDER BY supplier, name')
     ]
+
+
+def save_own_offer(conn, offer, number=None):
+    """
+    Add an offer or replace the one with the same supplier and name
+
+    :param number: ID of the own offer to change
+    :return: False if there is no offer with this ID
+    """
+    values = {**offer, 'tiers': json.dumps(offer['tiers']), 'schedule': json.dumps(offer['schedule'])}
+    names = list(values)
+    if number is None:
+        conn.execute(f"INSERT OR REPLACE INTO offers ({', '.join(names)}) "
+                     f"VALUES ({', '.join('?' * len(names))})", list(values.values()))
+        return True
+    try:
+        return conn.execute(f"UPDATE offers SET {', '.join(f'{name} = ?' for name in names)} "
+                            'WHERE id = ?', [*values.values(), number]).rowcount > 0
+    except sqlite3.IntegrityError as error:
+        raise QueryError('There already is an own offer with this supplier and name') from error
 
 
 class Usage:
@@ -192,15 +221,21 @@ def _get_energy_cost(offer, price, usage, tax):
     return total
 
 
+def _get_prices(offer, usage):
+    """Get the price and the fee for a monthly consumption in kWh."""
+    prices = offer
+    for tier in offer['tiers']:
+        if usage >= tier['from']:
+            prices = tier
+    return prices
+
+
 def _get_cost(offer, months, balancing, tax):
     total = 0
     for start, usage in months.items():
         days = monthrange(start.year, start.month)[1]
         part = len(usage.days) / days
-        prices = offer
-        for tier in offer['tiers']:
-            if usage.consumed / part >= tier['from']:
-                prices = tier
+        prices = _get_prices(offer, usage.consumed / part)
         total += _get_energy_cost(offer, prices['price'], usage, tax) + prices['fee'] * part
         if offer['balancing']:
             total += usage.consumed * balancing.get(start.isoformat()[:7], 0) / 100 * tax
@@ -238,8 +273,12 @@ def compare_offers(conn, meter, first, last, today=None):
 
     def calculate(offer):
         cost = _get_cost(offer, months, balancing, tax)
+        prices = _get_prices(offer, average)
         return {
             **offer,
+            # Prices for the average consumption
+            'used_price': prices['price'],
+            'used_fee': prices['fee'],
             'cost': cost,
             'monthly': cost / length if length else None,
             'average_price': cost / consumed * 100 if consumed else None,
@@ -247,10 +286,10 @@ def compare_offers(conn, meter, first, last, today=None):
                         and (offer['max_usage'] is None or average <= offer['max_usage'])
         }
 
-    own = get_own_offers(conn)
-    replaced = {(offer['supplier'].lower(), offer['name'].lower()) for offer in own}
-    offers = own + [offer for offer in OFFERS
-                    if (offer['supplier'].lower(), offer['name'].lower()) not in replaced]
+    included = {_get_key(offer): offer for offer in OFFERS}
+    own = {_get_key(offer): {**offer, 'replaces': _get_key(offer) in included}
+           for offer in get_own_offers(conn)}
+    offers = (included | own).values()
     current = _get_current(tariff)
     return {
         'offers': sorted(map(calculate, offers), key=lambda offer: offer['cost']) if months else [],

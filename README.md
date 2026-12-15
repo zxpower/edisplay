@@ -79,7 +79,7 @@ The Suppliers page calculates what the consumption of the selected months would 
 - Offers with a fixed price, the Nord Pool price and prices that depend on the time of day are compared. The last ones use the hour of each reading, weekends and public holidays.
 - The costs have the electricity, the monthly fee, the balancing capacity fee and VAT. Grid fees are the same with all suppliers, so they are left out.
 - Fixed prices are the current offers, but Nord Pool prices are from the past.
-- The included offers are in `app/offers.py`, copied from [energija24.lv](https://www.energija24.lv/) on 16 December 2026. They are not updated automatically. Newer prices and personal offers can be added on the page and replace the included ones with the same supplier and name.
+- The included offers are in `app/offers.py`, copied from [energija24.lv](https://www.energija24.lv/) on 16 December 2026. They are not updated automatically. All offers can be changed on the page and new ones can be added. Changes of an included offer are saved in the database and can be undone.
 - Terms that could not be confirmed are described in the notes of the offer. Check the offer with the supplier before signing.
 
 ## Data

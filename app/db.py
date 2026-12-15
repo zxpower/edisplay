@@ -84,6 +84,12 @@ CREATE TABLE IF NOT EXISTS offers (
     fee REAL NOT NULL,
     balancing INTEGER NOT NULL,
     note TEXT NOT NULL,
+    exit_fee REAL,
+    min_usage REAL,
+    max_usage REAL,
+    -- JSON lists with other prices by the monthly consumption and by the time of day
+    tiers TEXT NOT NULL DEFAULT '[]',
+    schedule TEXT NOT NULL DEFAULT '[]',
     UNIQUE (supplier, name)
 );
 
@@ -120,6 +126,21 @@ BALANCING = {
     '2026-11': 0.169, '2026-12': 0.216, '2027-01': 0.081, '2027-02': 0.013
 }
 
+# Columns missing in the databases created by earlier versions
+ADDED_COLUMNS = {
+    'tariffs': {
+        'fixed_balancing': 'INTEGER NOT NULL DEFAULT 1',
+        'dynamic_balancing': 'INTEGER NOT NULL DEFAULT 1'
+    },
+    'offers': {
+        'exit_fee': 'REAL',
+        'min_usage': 'REAL',
+        'max_usage': 'REAL',
+        'tiers': "TEXT NOT NULL DEFAULT '[]'",
+        'schedule': "TEXT NOT NULL DEFAULT '[]'"
+    }
+}
+
 
 def db_path():
     """Get the path of the database file."""
@@ -147,10 +168,11 @@ def init():
     db_path().parent.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
-        columns = {row['name'] for row in conn.execute('PRAGMA table_info(tariffs)')}
-        for column in ('fixed_balancing', 'dynamic_balancing'):
-            if column not in columns:
-                conn.execute(f'ALTER TABLE tariffs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 1')
+        for table, columns in ADDED_COLUMNS.items():
+            existing = {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}
+            for column, definition in columns.items():
+                if column not in existing:
+                    conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
         # Values changed by the user are kept
         conn.executemany('INSERT OR IGNORE INTO balancing VALUES (?, ?)', BALANCING.items())
 
