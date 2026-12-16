@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import costs, db, grid, importer, offers, prices, queries
+from . import costs, db, grid, importer, neto, offers, prices, queries
 
 STATIC = pathlib.Path(__file__).parent.parent / 'static'
 
@@ -60,6 +60,7 @@ async def handle_error(_request, error):
 class MeterName(BaseModel):
     """Name of a meter, empty to show its number"""
     name: str = Field(max_length=100)
+    neto: bool | None = None
 
 
 class Tariff(BaseModel):
@@ -163,8 +164,8 @@ def meters():
 def rename_meter(meter: str, body: MeterName):
     """Change the name of a meter."""
     with db.connect() as conn:
-        cursor = conn.execute('UPDATE meters SET name = ? WHERE id = ?',
-                              (body.name.strip() or None, meter))
+        cursor = conn.execute('UPDATE meters SET name = ?, neto = coalesce(?, neto) WHERE id = ?',
+                              (body.name.strip() or None, body.neto, meter))
         if not cursor.rowcount:
             raise HTTPException(404, 'Meter not found')
         return queries.get_meters(conn)
@@ -214,6 +215,13 @@ def save_balancing(month: Annotated[str, Path(pattern=r'^20\d{2}-(0[1-9]|1[0-2])
     with db.connect() as conn:
         conn.execute('INSERT OR REPLACE INTO balancing VALUES (?, ?)', (month, body.price))
         return costs.get_balancing(conn)
+
+
+@app.get('/api/neto')
+def get_neto(meter: str):
+    """Get the NETO accounting of a meter."""
+    with db.connect() as conn:
+        return neto.get_summary(conn, meter)
 
 
 @app.get('/api/plans')

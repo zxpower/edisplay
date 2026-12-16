@@ -8,6 +8,7 @@ from collections import defaultdict
 from datetime import date, datetime
 
 from .db import BALANCING_SINCE, TIME_ZONE, local_date
+from .neto import get_shares
 from .queries import get_covered, get_missing, get_rows
 
 # Prices are in ct/kWh and fees in EUR per month, all without VAT
@@ -54,21 +55,29 @@ class Costs:
 
     def __init__(self):
         self.consumed = 0
+        self.paid = 0
         self.parts = defaultdict(float)
         self.has_fixed = True
 
-    def add_energy(self, tariff, consumed, price, balancing):
-        """Add a reading, the price is in EUR/MWh and the balancing fee in ct/kWh."""
+    def add_energy(self, tariff, consumed, share, price, balancing):
+        """
+        Add a reading, the price is in EUR/MWh and the balancing fee in ct/kWh
+
+        :param share: part of the consumption to pay for, less than 1 with NETO accounting.
+                      Grid fees are paid for all the consumption.
+        """
+        paid = consumed * share
         self.consumed += consumed
-        self._add('dynamic_energy', consumed * (price / 10 + tariff['markup']) / 100, tariff)
+        self.paid += paid
+        self._add('dynamic_energy', paid * (price / 10 + tariff['markup']) / 100, tariff)
         self._add('grid', consumed * tariff['grid_price'] / 100, tariff)
         for option in ('fixed', 'dynamic'):
             if tariff[f'{option}_balancing']:
-                self._add(f'{option}_balancing', consumed * balancing / 100, tariff)
+                self._add(f'{option}_balancing', paid * balancing / 100, tariff)
         if tariff['fixed_price'] is None:
             self.has_fixed = False
         else:
-            self._add('fixed_energy', consumed * tariff['fixed_price'] / 100, tariff)
+            self._add('fixed_energy', paid * tariff['fixed_price'] / 100, tariff)
 
     def add_day(self, tariff, day):
         """Add the part of the monthly fees for one day."""
@@ -88,7 +97,7 @@ class Costs:
         return {
             'energy': energy, 'fee': fee, 'balancing': balancing, 'grid': grid, 'vat': vat,
             'total': energy + fee + balancing + grid + vat,
-            'price': energy / self.consumed * 100 if self.consumed else None
+            'price': energy / self.paid * 100 if self.paid else None
         }
 
     def as_dict(self):
@@ -97,6 +106,7 @@ class Costs:
         fixed = self._get_option('fixed') if self.has_fixed else None
         return {
             'consumed': self.consumed,
+            'paid': self.paid,
             'fixed': fixed,
             'dynamic': dynamic,
             'difference': dynamic['total'] - fixed['total'] if fixed else None
@@ -113,6 +123,7 @@ def get_costs(conn, meter, first, last, today=None):
     today = today or datetime.now(TIME_ZONE).date()
     tariffs = get_tariffs(conn, meter)
     balancing = get_balancing(conn)
+    shares = get_shares(conn, meter)
     rows = get_rows(conn, meter, first, last)
 
     months = defaultdict(Costs)
@@ -138,7 +149,8 @@ def get_costs(conn, meter, first, last, today=None):
                 and (tariff['fixed_balancing'] or tariff['dynamic_balancing']):
             without_balancing.add(name)
         for costs in (month, totals):
-            costs.add_energy(tariff, row['consumed'], row['price'], balancing.get(name, 0))
+            costs.add_energy(tariff, row['consumed'], shares.get(name, 1), row['price'],
+                             balancing.get(name, 0))
             if day not in days:
                 costs.add_day(tariff, day)
         days[day] = tariff
@@ -158,6 +170,7 @@ def get_costs(conn, meter, first, last, today=None):
     current = find_tariff(tariffs, min(last, today))
     return {
         'contract': current and current['contract'],
+        'neto': bool(shares),
         'months': result,
         'totals': totals.as_dict() if months else None,
         'missing': get_missing(covered, max(first, min(covered, default=first)), last, today),

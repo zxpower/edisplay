@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 from .costs import find_tariff, get_balancing, get_tariffs
 from .db import BALANCING_SINCE, TIME_ZONE, local_date
 from .grid import DEFAULT_VAT
+from .neto import get_shares
 from .queries import QueryError, get_rows
 
 # Offers for households published on https://www.energija24.lv/
@@ -164,28 +165,37 @@ def save_own_offer(conn, offer, number=None):
 
 
 class Usage:
-    """Consumption of a month, grouped by the hour and the type of the day"""
+    """
+    Consumption of a month to pay for, grouped by the hour and the type of the day
 
-    def __init__(self):
+    :param share: part of the consumption to pay for, less than 1 with NETO accounting
+    """
+
+    def __init__(self, share):
+        self.share = share
+        self.total = 0
         self.groups = defaultdict(lambda: [0, 0])
         self.days = set()
 
     def add(self, row, day, hour, is_free):
         """Add a reading."""
         group = self.groups[hour, is_free]
-        group[0] += row['consumed']
+        paid = row['consumed'] * self.share
+        self.total += row['consumed']
+        group[0] += paid
         # Nord Pool prices are in EUR/MWh
-        group[1] += row['consumed'] * row['price'] / 1000
+        group[1] += paid * row['price'] / 1000
         self.days.add(day)
 
     @property
     def consumed(self):
-        """Get the consumption in kWh."""
+        """Get the consumption to pay for in kWh."""
         return sum(consumed for consumed, _ in self.groups.values())
 
 
 def _get_usage(conn, meter, first, last, today):
-    months = defaultdict(Usage)
+    months = {}
+    shares = get_shares(conn, meter)
     free_days = {}
     unpriced = 0
     for row in get_rows(conn, meter, first, last):
@@ -198,8 +208,11 @@ def _get_usage(conn, meter, first, last, today):
         if day not in free_days:
             free_days[day] = is_free_day(day)
         hour = datetime.fromtimestamp(row['start'], TIME_ZONE).hour
-        months[day.replace(day=1)].add(row, day, hour, free_days[day])
-    return months, unpriced / 3600
+        start = day.replace(day=1)
+        if start not in months:
+            months[start] = Usage(shares.get(start.isoformat()[:7], 1))
+        months[start].add(row, day, hour, free_days[day])
+    return months, unpriced / 3600, bool(shares)
 
 
 def _in_period(period, hour, is_free):
@@ -264,7 +277,7 @@ def compare_offers(conn, meter, first, last, today=None):
     tariff = find_tariff(get_tariffs(conn, meter), today)
     tax = 1 + (tariff['vat'] if tariff else DEFAULT_VAT) / 100
     balancing = get_balancing(conn)
-    months, unpriced = _get_usage(conn, meter, first, last, today)
+    months, unpriced, neto = _get_usage(conn, meter, first, last, today)
 
     length = sum(len(usage.days) / monthrange(start.year, start.month)[1]
                  for start, usage in months.items())
@@ -294,7 +307,9 @@ def compare_offers(conn, meter, first, last, today=None):
     return {
         'offers': sorted(map(calculate, offers), key=lambda offer: offer['cost']) if months else [],
         'current': calculate(current) if current and months else None,
-        'consumed': consumed,
+        'consumed': sum(usage.total for usage in months.values()),
+        'paid': consumed,
+        'neto': neto,
         'average_usage': average,
         'months': length,
         'unpriced_hours': unpriced,

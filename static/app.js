@@ -341,6 +341,7 @@ function costTable({ fixed, dynamic }) {
 function costNotes(data) {
   const note = (text) => element('p', { className: 'note' }, text);
   return [
+    ...(data.neto && data.totals ? [element('p', {}, `With NETO ${number(data.totals.paid)} of ${number(data.totals.consumed)} kWh are left to pay for. Grid fees are paid for all of them.`)] : []),
     ...(data.unpriced_hours ? [note(`${number(data.unpriced_hours, 0)} hours without a Nord Pool price are not included.`)] : []),
     ...(data.days_without_tariff ? [note(`${data.days_without_tariff} days before the first entry in Prices are not included.`)] : []),
     ...(data.months_without_balancing.length ? [note(`The balancing capacity fee is not entered for ${data.months_without_balancing.join(', ')}, so it is not included. Add it in Settings.`)] : []),
@@ -406,9 +407,9 @@ function renderCosts(result, data, name) {
   const incomplete = data.months.filter((month) => !month.complete);
   const chart = element('div', { className: 'chart' });
   const monthName = ({ month }) => formatDate(`${month}-01`, { month: 'long', year: 'numeric' });
-  const columns = ['Month', 'Consumed, kWh', 'Fixed price, €', 'Nord Pool, €', 'Difference, €', 'Average fixed, ct/kWh', 'Average Nord Pool, ct/kWh'];
-  const values = (item) => [item.consumed, item.fixed?.total ?? null, item.dynamic.total, item.difference, item.fixed?.price ?? null, item.dynamic.price];
-  const cells = (item) => values(item).map((value, i) => (i === 3 ? signed(value) : money(value)));
+  const columns = ['Month', 'Consumed, kWh', ...(data.neto ? ['To pay, kWh'] : []), 'Fixed price, €', 'Nord Pool, €', 'Difference, €', 'Average fixed, ct/kWh', 'Average Nord Pool, ct/kWh'];
+  const values = (item) => [item.consumed, ...(data.neto ? [item.paid] : []), item.fixed?.total ?? null, item.dynamic.total, item.difference, item.fixed?.price ?? null, item.dynamic.price];
+  const cells = (item) => values(item).map((value, i) => (i === (data.neto ? 4 : 3) ? signed(value) : money(value)));
   const csv = element('button', { type: 'button' }, 'Download CSV');
   csv.addEventListener('click', () => download(`${name}.csv`, [...columns, 'Complete'],
     data.months.map((month) => [month.month, ...values(month), month.complete ? 'yes' : 'no'])));
@@ -458,10 +459,36 @@ function showCosts() {
   if (!parameters) {
     result.replaceChildren(element('p', { className: 'card' }, 'There are no readings yet.'));
     $('#grid-result').replaceChildren();
+    $('#neto').hidden = true;
     return;
   }
   const name = `costs-${parameters.first.slice(0, 7)}-${parameters.last.slice(0, 7)}`;
-  attempt(() => Promise.all([load(result, 'costs', parameters, name, renderCosts), showGridPlans(parameters)]));
+  attempt(() => Promise.all([load(result, 'costs', parameters, name, renderCosts), showGridPlans(parameters), showNeto(parameters)]));
+}
+
+// NETO accounting
+
+async function showNeto({ meter, first, last }) {
+  const data = await api(`neto?${new URLSearchParams({ meter })}`);
+  if (meter !== state.meter) return;
+  const card = $('#neto');
+  card.hidden = !data.neto;
+  if (!data.neto) return;
+  const note = (text) => element('p', { className: 'note' }, text);
+  const expires = longDate(data.expires);
+  const months = data.months.filter(({ month }) => month >= first.slice(0, 7) && month <= last.slice(0, 7));
+  let advice = '';
+  if (data.balance > 0.005 && data.needed !== null) {
+    advice = `Until then you used ${number(data.needed, 0)} kWh more than you sent to the grid a year ago, ${data.needed >= data.balance
+      ? 'so all of it would be used.' : `so about ${number(data.balance - data.needed, 0)} kWh would be lost.`}`;
+  }
+  card.replaceChildren(element('h2', {}, 'NETO accounting'),
+    element('p', { className: 'headline' }, data.balance > 0.005 ? `${number(data.balance)} kWh are saved. They can be used until ${expires}, when the rest is deleted.` : 'No electricity is saved at the moment.'),
+    ...(advice ? [element('p', {}, advice)] : []),
+    ...(data.uncertain ? [note('The electricity saved before the first readings is not known. Import the NETO data of the portal.')] : []),
+    ...(months.length ? [element('div', { className: 'table-wrap' }, table(['Month', 'Consumed, kWh', 'Sent, kWh', 'Saved at the end, kWh', 'To pay, kWh', 'Data'], [...months].reverse().map((month) => [
+      formatDate(`${month.month}-01`, { month: 'long', year: 'numeric' }), ...['consumed', 'sent', 'balance', 'payable'].map((key) => ({ number: number(month[key]) })), month.official ? 'Portal' : 'Calculated'])))] : []),
+    element('p', { className: 'muted' }, 'Electricity sent to the grid is subtracted from the consumption of the same month, and the rest is saved for the next months. Grid fees are paid for all the consumption. Costs by day and by price assume that the electricity to pay for is divided in the month in the same way as the consumption.'));
 }
 
 // Recommendation of the grid tariff plan
@@ -612,7 +639,7 @@ async function saveOffer(form) {
 
 function renderSuppliers(result, data, name) {
   result.replaceChildren();
-  const { current, consumed, average_usage: usage } = data;
+  const { current, consumed, paid, average_usage: usage } = data;
   if (!data.offers.length) {
     result.append(element('p', { className: 'card' }, 'There are no readings with prices for this period.'));
     return;
@@ -634,6 +661,7 @@ function renderSuppliers(result, data, name) {
     }
     result.append(element('p', { className: 'headline' }, text));
   }
+  if (data.neto) result.append(element('p', {}, `With NETO ${number(paid, 0)} of ${number(consumed, 0)} kWh are left to pay for. Before changing the supplier check that it accepts NETO accounting, because leaving it deletes the saved electricity.`));
   if (!current) result.append(note('Enter the prices of your current contract in Settings to compare the offers with it.'));
   if (data.unpriced_hours) result.append(note(`${number(data.unpriced_hours, 0)} hours without a Nord Pool price are not included.`));
   if (data.months_without_balancing.length) result.append(note(`The balancing capacity fee is not entered for ${data.months_without_balancing.join(', ')}. Add it in Settings.`));
@@ -670,7 +698,7 @@ function renderSuppliers(result, data, name) {
   result.append(element('div', { className: 'card' },
     element('h2', {}, 'Offers'),
     element('div', { className: 'table-wrap offers' }, list),
-    element('p', { className: 'muted' }, `Costs of ${number(consumed, 0)} kWh (${number(usage, 0)} kWh per month) with VAT, the monthly fee and the balancing capacity fee. Grid fees are not included, because they are the same with all suppliers. Fixed prices are the ones offered now, Nord Pool prices are from the selected months and can be different in the future.`),
+    element('p', { className: 'muted' }, `Costs of ${number(paid, 0)} kWh (${number(usage, 0)} kWh per month) with VAT, the monthly fee and the balancing capacity fee. Grid fees are not included, because they are the same with all suppliers. Fixed prices are the ones offered now, Nord Pool prices are from the selected months and can be different in the future.`),
     ...(unsuitable.length ? [element('p', { className: 'muted offers' }, 'Not shown, because they are for a different consumption: ', ...unsuitable.flatMap((offer, i) => {
       const limits = [offer.min_usage !== null && `from ${offer.min_usage}`, offer.max_usage !== null && `up to ${offer.max_usage}`].filter(Boolean).join(' ');
       return [`${i ? ', ' : ''}${label(offer)} (${limits} kWh per month)`, ...getButtons(offer)];
@@ -744,13 +772,14 @@ async function runImport(button, path, options) {
 function showMeters() {
   const rows = meters.map((meter) => {
     const input = element('input', { value: meter.name ?? '', placeholder: meter.id, maxLength: 100, ariaLabel: `Name of ${meter.id}` });
+    const neto = element('input', { type: 'checkbox', checked: meter.neto });
     const button = element('button', {}, 'Save');
-    const form = element('form', { className: 'filters' }, element('label', {}, meter.id, input), button,
+    const form = element('form', { className: 'filters' }, element('label', {}, meter.id, input), element('label', {}, neto, 'NETO accounting'), button,
       element('span', { className: 'muted' }, meter.first ? `${longDate(meter.first)} – ${longDate(meter.last)}` : 'No readings'));
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       attempt(async () => {
-        await api(`meters/${encodeURIComponent(meter.id)}`, { method: 'PUT', json: { name: input.value } });
+        await api(`meters/${encodeURIComponent(meter.id)}`, { method: 'PUT', json: { name: input.value, neto: neto.checked } });
         await loadMeters();
       });
     });

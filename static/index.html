@@ -53,6 +53,7 @@
         <label>To <select id="costs-to"></select></label>
       </div>
       <div class="result" id="costs-result"></div>
+      <div class="card" id="neto" hidden></div>
       <div class="card">
         <h2>Grid tariff plan</h2>
         <div class="filters"><label>Connection <select id="grid-connection"><option value="">From the prices in Settings</option></select></label></div>
@@ -171,7 +172,7 @@
       </div>
       <form class="card" id="upload-form">
         <h2>Upload files</h2>
-        <p>File names must look like <code>2026-11-01.json</code> or <code>2026-11-01-15min.json</code>.</p>
+        <p>File names must look like <code>2026-11-01.json</code> or <code>2026-11-01-15min.json</code>, or be <code>neto.json</code>.</p>
         <div class="filters">
           <label>Meter number <input name="meter" list="meter-ids" required maxlength="64" pattern="[A-Za-z0-9_\-]+"></label>
           <datalist id="meter-ids"></datalist>

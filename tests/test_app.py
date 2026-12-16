@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from app import cli, costs, db, grid, importer, offers, prices, queries
+from app import cli, costs, db, grid, importer, neto, offers, prices, queries
 from app.main import app
 
 TODAY = date(2026, 12, 16)
@@ -222,7 +222,7 @@ def test_api(env):
         assert client.put('/api/meters/x', json={'name': 'x'}).status_code == 404
         client.post('/api/import')
         assert client.get('/api/meters').json()[0] == {
-            'id': 'm1', 'name': 'Home', 'first': '2026-12-01', 'last': '2026-12-01'}
+            'id': 'm1', 'name': 'Home', 'neto': False, 'first': '2026-12-01', 'last': '2026-12-01'}
 
         files = [('files', ('2026-12-02.json', make_file(date(2026, 12, 2), 60)))]
         assert client.post('/api/upload', data={'meter': 'm3'}, files=files).json()['files'] == 1
@@ -557,3 +557,101 @@ def test_upgrade_of_offers():
     with db.connect() as conn:
         offer, = offers.get_own_offers(conn)
     assert (offer['price'], offer['tiers'], offer['schedule'], offer['exit_fee']) == (10, [], [], None)
+
+
+def load_neto_year():
+    """Import months with the consumption and the sent electricity as (month, A+, A-)."""
+    for month, consumed, sent in ((3, 300, 100), (4, 100, 400), (5, 200, 100), (6, 450, 0)):
+        hours = (db.day_start(date(2026, month + 1, 1)) - db.day_start(date(2026, month, 1))) / 3600
+        days = [date(2026, month, 1) + timedelta(days=i) for i in range(int(hours + 1) // 24)]
+        load(*((f'{day}.json', make_file(day, 60, consumed / hours, sent / hours)) for day in days))
+    with db.connect() as conn:
+        conn.execute("UPDATE meters SET neto = 1")
+
+
+def test_neto_from_readings():
+    load_neto_year()
+    with db.connect() as conn:
+        months = neto.get_months(conn, 'm1')
+        assert [month['balance'] for month in months] == pytest.approx([0, 300, 200, 0])
+        assert [month['payable'] for month in months] == pytest.approx([200, 0, 0, 250])
+        assert not any(month['official'] or month['uncertain'] for month in months)
+        assert list(neto.get_shares(conn, 'm1').values()) == pytest.approx([2 / 3, 0, 0, 5 / 9])
+        conn.execute('UPDATE meters SET neto = 0')
+        assert neto.get_shares(conn, 'm1') == {}
+        assert neto.get_summary(conn, 'm1') == {'neto': False, 'months': []}
+
+
+def test_neto_file():
+    load_neto_year()
+    rows = [{'month': '2026-02', 'A+': 5, 'A-': 9, 'balance': 4, 'payable': 0},
+            {'month': '2026-04', 'A+': 100, 'A-': 410.5, 'balance': 310.5, 'payable': 0}]
+    assert load(('neto.json', json.dumps(rows)))['errors'] == []
+    with db.connect() as conn:
+        months = neto.get_months(conn, 'm1')
+        # The balance is deleted in March and continues from the data of the portal in May
+        assert [month['balance'] for month in months] == pytest.approx([4, 0, 310.5, 210.5, 0])
+        assert [month['official'] for month in months] == [True, False, True, False, False]
+        assert neto.is_neto(conn, 'm1')
+        conn.execute('UPDATE meters SET neto = 0')
+    load(('neto.json', json.dumps(rows)))
+    with db.connect() as conn:
+        assert not neto.is_neto(conn, 'm1')
+    for wrong in ('{}x', '{"a": 1}', '[{"month": "2026-13", "A+": 1, "A-": 1, "balance": 1, "payable": 1}]',
+                  '[{"month": "2026-12", "A+": 1, "A-": 1, "balance": null, "payable": 1}]'):
+        result = importer.import_files([('m1', 'neto.json', lambda content=wrong: content)])
+        assert len(result['errors']) == 1, wrong
+
+
+def test_neto_summary():
+    load_neto_year()
+    with db.connect() as conn:
+        summary = neto.get_summary(conn, 'm1', date(2026, 6, 1))
+        assert summary['expires'] == '2027-03-01' and summary['needed'] is None
+        assert neto.get_summary(conn, 'm1', date(2027, 2, 28))['expires'] == '2027-03-01'
+        # A new year starts without the electricity saved before it
+        conn.execute("INSERT INTO neto VALUES ('m1', '2027-02', 0, 9, 9, 0)")
+        assert neto.get_summary(conn, 'm1', date(2027, 2, 28))['balance'] == 9
+        assert neto.get_summary(conn, 'm1', date(2027, 3, 1))['balance'] == 0
+
+
+def test_neto_costs_and_offers():
+    load_neto_year()
+    prices.update_prices()
+    result = get_costs('2026-03-01', '2026-06-30',
+                       ('2026-01-01', {'fixed_balancing': True, 'vat': 0}))
+    assert result['neto'] and result['totals']['consumed'] == pytest.approx(1050)
+    assert result['totals']['paid'] == pytest.approx(450)
+    march, april, _, june = result['months']
+    assert april['paid'] == 0 and april['fixed']['energy'] == 0 and april['fixed']['price'] is None
+    assert april['fixed']['grid'] == pytest.approx(100 * 0.04 + 31)
+    assert march['fixed']['energy'] == pytest.approx(200 * 0.12)
+    assert march['dynamic']['energy'] == pytest.approx(200 * 0.11)
+    assert june['fixed']['balancing'] == pytest.approx(250 * 0.00387)
+    assert june['fixed']['price'] == pytest.approx(12)
+
+    result, found = compare_offers('2026-06-01', '2026-06-30')
+    assert result['neto'] and result['consumed'] == pytest.approx(450)
+    assert result['paid'] == pytest.approx(250) and result['average_usage'] == pytest.approx(250)
+    assert found['Virši Fiksētā elektrība, 24 months']['cost'] == pytest.approx(
+        250 * 0.1335 + 1.98 + 250 * 0.00387)
+    assert result['current']['cost'] == pytest.approx(250 * 0.12 + 3.1 + 250 * 0.00387)
+
+
+def test_neto_setting():
+    load(('2026-12-01.json', make_file(date(2026, 12, 1), 60)))
+    with TestClient(app, base_url='http://localhost') as client:
+        assert client.get('/api/meters').json()[0]['neto'] is False
+        assert client.put('/api/meters/m1', json={'name': 'A', 'neto': True}).json()[0]['neto']
+        assert client.put('/api/meters/m1', json={'name': 'B'}).json()[0]['neto']
+        summary = client.get('/api/neto', params={'meter': 'm1'}).json()
+        assert summary['uncertain'] and summary['months'][0]['payable'] == pytest.approx(12)
+
+
+def test_neto_needed_a_year_ago():
+    load_month(2026, 2, 672, days=28)
+    with db.connect() as conn:
+        conn.execute('UPDATE meters SET neto = 1')
+        # 19 to 28 February, 1 kWh consumed and 0.5 kWh sent each hour
+        assert neto.get_summary(conn, 'm1', date(2027, 2, 19))['needed'] == pytest.approx(120)
+        assert neto.get_summary(conn, 'm1', date(2027, 1, 19))['needed'] is None

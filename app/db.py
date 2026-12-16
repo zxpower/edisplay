@@ -20,8 +20,21 @@ time.tzset()
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meters (
     id TEXT PRIMARY KEY,
-    name TEXT
+    name TEXT,
+    neto INTEGER NOT NULL DEFAULT 0
 );
+
+-- NETO accounting of the portal, kWh. The balance is the electricity saved at the end of the
+-- month.
+CREATE TABLE IF NOT EXISTS neto (
+    meter TEXT NOT NULL REFERENCES meters (id),
+    month TEXT NOT NULL,
+    consumed REAL NOT NULL,
+    sent REAL NOT NULL,
+    balance REAL NOT NULL,
+    payable REAL NOT NULL,
+    PRIMARY KEY (meter, month)
+) WITHOUT ROWID;
 
 -- Imported readings, kind is A+ (consumed) or A- (sent to grid), values in kWh
 CREATE TABLE IF NOT EXISTS readings (
@@ -128,6 +141,7 @@ BALANCING = {
 
 # Columns missing in the databases created by earlier versions
 ADDED_COLUMNS = {
+    'meters': {'neto': 'INTEGER NOT NULL DEFAULT 0'},
     'tariffs': {
         'fixed_balancing': 'INTEGER NOT NULL DEFAULT 1',
         'dynamic_balancing': 'INTEGER NOT NULL DEFAULT 1'

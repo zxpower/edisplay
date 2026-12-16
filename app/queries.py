@@ -27,13 +27,14 @@ def get_meters(conn):
     Get the meters with the dates of the first and the last reading
     """
     rows = conn.execute("""
-        SELECT m.id, m.name, min(e.start) AS first, max(e.start) AS last
+        SELECT m.id, m.name, m.neto, min(e.start) AS first, max(e.start) AS last
         FROM meters m LEFT JOIN energy e ON e.meter = m.id
         GROUP BY m.id ORDER BY coalesce(m.name, m.id)
     """)
     return [{
         'id': row['id'],
         'name': row['name'],
+        'neto': bool(row['neto']),
         'first': row['first'] and local_date(row['first']).isoformat(),
         'last': row['last'] and local_date(row['last']).isoformat()
     } for row in rows]

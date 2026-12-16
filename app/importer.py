@@ -1,5 +1,5 @@
 """
-Import of the JSON files saved by hourly.py of the e-st.lv scraper
+Import of the JSON files saved by hourly.py and neto.py of the e-st.lv scraper
 """
 
 import json
@@ -13,6 +13,8 @@ from pathlib import Path
 from .db import connect, day_start, next_day
 
 FILE_NAME = re.compile(r'(\d{4}-\d{2}-\d{2})(-15min)?\.json')
+NETO_FILE = 'neto.json'
+MONTH = re.compile(r'20\d{2}-(0[1-9]|1[0-2])')
 METER_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 
 
@@ -37,7 +39,8 @@ def parse_file(name, content):
     """
     match = FILE_NAME.fullmatch(name)
     if not match:
-        raise ImportFileError('the name must look like 2026-11-01.json or 2026-11-01-15min.json')
+        raise ImportFileError('the name must look like 2026-11-01.json or 2026-11-01-15min.json, '
+                              'or be neto.json')
 
     interval = 900 if match[2] else 3600
     try:
@@ -67,11 +70,40 @@ def parse_file(name, content):
                 raise ImportFileError('the readings do not match the date in the name')
             if value is None:
                 continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)) \
-                    or not math.isfinite(value):
+            if not _is_number(value):
                 raise ImportFileError('the content is not in the expected format')
             rows.append((kind, start, interval, value))
     return rows
+
+
+def _is_number(value):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def parse_neto(content):
+    """
+    Parse and check the file with the NETO accounting
+
+    :return: list of (month, consumed, sent, balance, payable)
+    """
+    try:
+        rows = [(item['month'], *(item[name] for name in ('A+', 'A-', 'balance', 'payable')))
+                for item in json.loads(content)]
+        valid = all(MONTH.fullmatch(month) and all(_is_number(value) and value >= 0 for value in values)
+                    for month, *values in rows)
+    except (ValueError, KeyError, TypeError) as error:
+        raise ImportFileError('the content is not in the expected format') from error
+    if not valid:
+        raise ImportFileError('the content is not in the expected format')
+    return rows
+
+
+def _save_neto(conn, meter, rows):
+    """Save the NETO accounting, it is turned on when the data is imported the first time."""
+    if not conn.execute('SELECT 1 FROM neto WHERE meter = ?', (meter,)).fetchone():
+        conn.execute('UPDATE meters SET neto = 1 WHERE id = ?', (meter,))
+    conn.executemany('INSERT OR REPLACE INTO neto VALUES (?, ?, ?, ?, ?, ?)',
+                     [(meter, *row) for row in rows])
 
 
 def _parse_time(value):
@@ -95,16 +127,20 @@ def import_files(files):
             try:
                 if not METER_ID.fullmatch(meter):
                     raise ImportFileError('the meter number is not valid')
-                rows = parse_file(name, read())
+                is_neto = name == NETO_FILE
+                rows = parse_neto(read()) if is_neto else parse_file(name, read())
             except (ImportFileError, OSError) as error:
                 result['errors'].append(f'{name}: {error}')
                 continue
 
             conn.execute('INSERT OR IGNORE INTO meters (id) VALUES (?)', (meter,))
-            conn.executemany('INSERT OR REPLACE INTO readings VALUES (?, ?, ?, ?, ?)',
-                             [(meter, *row) for row in rows])
             meters.add(meter)
             result['files'] += 1
+            if is_neto:
+                _save_neto(conn, meter, rows)
+                continue
+            conn.executemany('INSERT OR REPLACE INTO readings VALUES (?, ?, ?, ?, ?)',
+                             [(meter, *row) for row in rows])
             result['readings'] += len(rows)
 
         for meter in meters:

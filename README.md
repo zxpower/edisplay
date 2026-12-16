@@ -46,6 +46,8 @@ The directory must have a subdirectory for each meter, e.g. `data/<meter>/2026-1
 
 Names of the meters are changed in Settings.
 
+To use the NETO data, save it with `neto.py` of the scraper and import it in the same way. The file is `data/<meter>/neto.json`.
+
 ## Costs
 
 ![Monthly comparison of the costs](docs/costs.png)
@@ -58,6 +60,15 @@ Enter the prices of each meter in Settings to compare a fixed price with Nord Po
 - Grid fees of Sadales tīkls consist of a price for each kWh and a monthly capacity fee. The values of the Pamata, Speciālais and Jaudīgais plans can be filled in automatically.
 - Monthly fees are divided by days and counted only for the days with readings.
 - Electricity sent to the grid is not included in the comparison.
+
+### NETO accounting
+
+It is turned on when `neto.json` is imported, or for each meter in Settings.
+
+- Electricity sent to the grid is subtracted from the consumption of the same month. If more is sent than consumed, the rest is saved and used in the next months. It is deleted on 1 March.
+- The electricity price and the balancing capacity fee are counted only for the consumption that is left to pay for. Grid fees are paid for all of it.
+- The data of the portal is used for the finished months. Months that are not in `neto.json` are calculated from the readings.
+- It is not known which hours are left to pay for, so it is assumed that they are divided in the same way as the consumption of the month. This affects only Nord Pool prices and prices by the time of day.
 
 ### Grid tariff plan
 
