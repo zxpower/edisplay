@@ -75,6 +75,7 @@ class Tariff(BaseModel):
     vat: float = Field(21, ge=0, le=100, allow_inf_nan=False)
     fixed_balancing: bool = True
     dynamic_balancing: bool = True
+    support: float = Field(0, ge=0, le=1000, allow_inf_nan=False)
 
     @model_validator(mode='after')
     def check_price(self):

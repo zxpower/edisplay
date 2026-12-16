@@ -61,6 +61,17 @@ Enter the prices of each meter in Settings to compare a fixed price with Nord Po
 - Monthly fees are divided by days and counted only for the days with readings.
 - Electricity sent to the grid is not included in the comparison.
 
+### Support for protected users
+
+The state support ("aizsargāto lietotāju atbalsts") is turned on for each meter in the prices in Settings, with the amount for each month. It is given for one contract, so do not turn it on for several meters unless each of them really has it.
+
+- The amounts are 25 € for large families and 20 € for low-income households, people with group I disability and families with a disabled child. If several apply, they are added together. Check them on the page of the [ministry](https://www.kem.gov.lv/lv/atbalsts-elektroenergijas-pateretajiem), because they are not updated automatically.
+- It is subtracted from the electricity and grid fees without VAT. VAT is paid for the full amount.
+- The unused part is saved for the next months and is deleted at the end of the year. It is also lost when the supplier is changed, but this is not included in the calculation.
+- The rules do not mention the monthly fee of the supplier and the balancing capacity fee. It is assumed that they are covered too.
+- For the days without readings it is not counted, the same as the monthly fees.
+- The comparisons of suppliers and grid tariff plans do not include it.
+
 ### NETO accounting
 
 It is turned on when `neto.json` is imported, or for each meter in Settings.

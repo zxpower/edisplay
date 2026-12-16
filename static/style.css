@@ -59,6 +59,8 @@ tfoot td { font-weight: 600; border-bottom: 0; }
 .fields legend { font-weight: 600; padding: 0 0 8px; }
 .fields label { display: grid; gap: 4px; align-items: start; align-content: start; }
 .fields small { min-height: 1.4em; }
+.fields label.check { display: block; align-self: center; }
+.fields label.check input { width: auto; margin: 0 .25rem 0 0; }
 .actions { display: flex; gap: 8px; justify-content: flex-end; }
 textarea { width: 100%; margin-top: 12px; font: 14px/1.5 ui-monospace, monospace; resize: vertical; }
 code { font: 13px ui-monospace, monospace; background: var(--page); padding: 1px 5px; border-radius: 4px; }

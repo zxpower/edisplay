@@ -232,6 +232,15 @@
             <label>Delivery, ct/kWh <input type="number" name="grid_price" min="0" max="1000" step="any" value="0" required><small></small></label>
             <label>Capacity fee, € per month <input type="number" name="grid_fee" min="0" step="any" value="0" required><small></small></label>
           </fieldset>
+          <fieldset class="fields">
+            <legend>State support</legend>
+            <label class="check"><input type="checkbox" id="has-support"> Aizsargāto lietotāju atbalsts</label>
+            <label>Support, € per month <input type="number" name="support" min="0.01" max="1000" step="any" list="support-amounts" required></label>
+            <datalist id="support-amounts"><option value="20"></option><option value="25"></option><option value="40"></option><option value="45"></option></datalist>
+          </fieldset>
+          <p class="muted">The support for protected users is 25 € for large families and 20 € for low-income households, people with
+            group I disability and families with a disabled child. If several apply, enter the sum. When it starts, changes or ends,
+            add a new entry from the first day of that month.</p>
           <p class="muted">Check the values on your bill. Before 2026 households with 16–25 A on the Pamata plan had a lower capacity
             fee because of state support.</p>
           <button class="primary">Save</button>

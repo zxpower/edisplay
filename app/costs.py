@@ -13,7 +13,7 @@ from .queries import get_covered, get_missing, get_rows
 
 # Prices are in ct/kWh and fees in EUR per month, all without VAT
 FIELDS = ('contract', 'fixed_price', 'fixed_fee', 'markup', 'dynamic_fee',
-          'grid_price', 'grid_fee', 'vat', 'fixed_balancing', 'dynamic_balancing')
+          'grid_price', 'grid_fee', 'vat', 'fixed_balancing', 'dynamic_balancing', 'support')
 
 
 def get_tariffs(conn, meter):
@@ -56,6 +56,7 @@ class Costs:
     def __init__(self):
         self.consumed = 0
         self.paid = 0
+        self.support = 0
         self.parts = defaultdict(float)
         self.has_fixed = True
 
@@ -85,6 +86,26 @@ class Costs:
         self._add('dynamic_fee', tariff['dynamic_fee'] / days, tariff)
         self._add('fixed_fee', tariff['fixed_fee'] / days, tariff)
         self._add('grid', tariff['grid_fee'] / days, tariff)
+        self.support += tariff['support'] / days
+
+    def add(self, other):
+        """Add the costs of another period."""
+        self.consumed += other.consumed
+        self.paid += other.paid
+        self.support += other.support
+        self.has_fixed = self.has_fixed and other.has_fixed
+        for name, value in other.parts.items():
+            self.parts[name] += value
+
+    def get_amount(self, name):
+        """Get the amount without VAT that can be covered by the state support."""
+        return sum(self.parts[part]
+                   for part in (f'{name}_energy', f'{name}_fee', f'{name}_balancing', 'grid'))
+
+    def apply_support(self, shares):
+        """Subtract the covered part of the amount, VAT is paid for the full amount."""
+        for name, share in shares.items():
+            self.parts[f'{name}_support'] = self.get_amount(name) * share
 
     def _add(self, name, value, tariff):
         self.parts[name] += value
@@ -94,9 +115,11 @@ class Costs:
         names = f'{name}_energy', f'{name}_fee', f'{name}_balancing', 'grid'
         energy, fee, balancing, grid = (self.parts[part] for part in names)
         vat = sum(self.parts[f'{part}_vat'] for part in names)
+        support = self.parts[f'{name}_support']
         return {
             'energy': energy, 'fee': fee, 'balancing': balancing, 'grid': grid, 'vat': vat,
-            'total': energy + fee + balancing + grid + vat,
+            'support': support,
+            'total': energy + fee + balancing + grid + vat - support,
             'price': energy / self.paid * 100 if self.paid else None
         }
 
@@ -113,21 +136,14 @@ class Costs:
         }
 
 
-def get_costs(conn, meter, first, last, today=None):
+def _sum_months(rows, tariffs, balancing, shares):
     """
-    Compare the costs of each month between two dates
+    Sum the costs of the readings by month
 
-    Only the consumed electricity is included. Readings without a Nord Pool price or a
-    tariff are left out of both options. Monthly fees are counted for the days with readings.
+    :return: costs by the first day of the month, seconds without a price, days without a
+             tariff, months without the balancing fee
     """
-    today = today or datetime.now(TIME_ZONE).date()
-    tariffs = get_tariffs(conn, meter)
-    balancing = get_balancing(conn)
-    shares = get_shares(conn, meter)
-    rows = get_rows(conn, meter, first, last)
-
     months = defaultdict(Costs)
-    totals = Costs()
     days = {}
     unpriced = 0
     without_tariff = set()
@@ -143,17 +159,75 @@ def get_costs(conn, meter, first, last, today=None):
         if row['price'] is None:
             unpriced += row['interval']
             continue
-        month = months[day.replace(day=1)]
+        costs = months[day.replace(day=1)]
         name = day.isoformat()[:7]
         if name >= BALANCING_SINCE and name not in balancing \
                 and (tariff['fixed_balancing'] or tariff['dynamic_balancing']):
             without_balancing.add(name)
-        for costs in (month, totals):
-            costs.add_energy(tariff, row['consumed'], shares.get(name, 1), row['price'],
-                             balancing.get(name, 0))
-            if day not in days:
-                costs.add_day(tariff, day)
+        costs.add_energy(tariff, row['consumed'], shares.get(name, 1), row['price'],
+                         balancing.get(name, 0))
+        if day not in days:
+            costs.add_day(tariff, day)
         days[day] = tariff
+    return months, unpriced, without_tariff, without_balancing
+
+
+def _get_support_shares(months):
+    """
+    Get the part of each month that is covered by the state support for protected users
+
+    The support can not be larger than the amount without VAT. The rest is used in the next
+    months and is deleted at the end of the year.
+
+    :param months: costs of the full months since the start of a year
+    :return: numbers from 0 to 1 for both options by month
+    """
+    result = {}
+    saved = {}
+    year = None
+    for start, costs in sorted(months.items()):
+        if start.year != year:
+            year, saved = start.year, {'fixed': 0, 'dynamic': 0}
+        result[start] = {}
+        for name in saved:
+            # Without a fixed price only the costs of Nord Pool are known
+            known = name if costs.has_fixed else 'dynamic'
+            amount = max(costs.get_amount(known), 0)
+            available = saved[name] + costs.support
+            used = min(available, amount)
+            saved[name] = available - used
+            result[start][name] = used / amount if amount else 0
+    return result
+
+
+def get_costs(conn, meter, first, last, today=None):
+    """
+    Compare the costs of each month between two dates
+
+    Only the consumed electricity is included. Readings without a Nord Pool price or a
+    tariff are left out of both options. Monthly fees and the state support are counted for
+    the days with readings.
+    """
+    today = today or datetime.now(TIME_ZONE).date()
+    tariffs = get_tariffs(conn, meter)
+    balancing = get_balancing(conn)
+    shares = get_shares(conn, meter)
+    rows = get_rows(conn, meter, first, last)
+
+    months, unpriced, without_tariff, without_balancing = \
+        _sum_months(rows, tariffs, balancing, shares)
+
+    if any(tariff['support'] for tariff in tariffs):
+        # The support depends on the full months and on the rest of the earlier ones
+        full = get_rows(conn, meter, date(first.year, 1, 1),
+                        last.replace(day=monthrange(last.year, last.month)[1]))
+        support = _get_support_shares(_sum_months(full, tariffs, balancing, shares)[0])
+        for start, costs in months.items():
+            costs.apply_support(support[start])
+
+    totals = Costs()
+    for costs in months.values():
+        totals.add(costs)
 
     covered = get_covered(rows)
     result = []
@@ -171,6 +245,7 @@ def get_costs(conn, meter, first, last, today=None):
     return {
         'contract': current and current['contract'],
         'neto': bool(shares),
+        'support': totals.support > 0,
         'months': result,
         'totals': totals.as_dict() if months else None,
         'missing': get_missing(covered, max(first, min(covered, default=first)), last, today),

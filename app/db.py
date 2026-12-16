@@ -77,6 +77,8 @@ CREATE TABLE IF NOT EXISTS tariffs (
     -- 1 if the supplier charges the balancing capacity fee in addition to the price
     fixed_balancing INTEGER NOT NULL DEFAULT 1,
     dynamic_balancing INTEGER NOT NULL DEFAULT 1,
+    -- State support for protected users, EUR per month, 0 if the meter does not have it
+    support REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (meter, valid_from)
 ) WITHOUT ROWID;
 
@@ -144,7 +146,8 @@ ADDED_COLUMNS = {
     'meters': {'neto': 'INTEGER NOT NULL DEFAULT 0'},
     'tariffs': {
         'fixed_balancing': 'INTEGER NOT NULL DEFAULT 1',
-        'dynamic_balancing': 'INTEGER NOT NULL DEFAULT 1'
+        'dynamic_balancing': 'INTEGER NOT NULL DEFAULT 1',
+        'support': 'REAL NOT NULL DEFAULT 0'
     },
     'offers': {
         'exit_fee': 'REAL',

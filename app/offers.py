@@ -310,6 +310,7 @@ def compare_offers(conn, meter, first, last, today=None):
         'consumed': sum(usage.total for usage in months.values()),
         'paid': consumed,
         'neto': neto,
+        'support': bool(tariff and tariff['support']),
         'average_usage': average,
         'months': length,
         'unpriced_hours': unpriced,

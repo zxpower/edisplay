@@ -285,7 +285,7 @@ def test_import_without_prices(env, monkeypatch, capsys):
 
 TARIFF = {'contract': 'fixed', 'fixed_price': 12.0, 'fixed_fee': 3.1, 'markup': 1.0,
           'dynamic_fee': 1.55, 'grid_price': 4.0, 'grid_fee': 31.0, 'vat': 21,
-          'fixed_balancing': False, 'dynamic_balancing': False}
+          'fixed_balancing': False, 'dynamic_balancing': False, 'support': 0}
 
 
 def get_costs(first, last, *tariffs, today=TODAY):
@@ -340,6 +340,61 @@ def test_costs_without_fixed_price_or_tariff():
     assert result['totals']['dynamic']['total'] > 0
 
 
+def load_days(first, last, value):
+    """Import hourly readings of several days."""
+    days = [first + timedelta(days=number) for number in range((last - first).days + 1)]
+    load(*((f'{day}.json', make_file(day, 60, value=value)) for day in days))
+    prices.update_prices()
+
+
+# Only the grid fee, 10 EUR per month
+SUPPORT = {'fixed_price': 0, 'fixed_fee': 0, 'markup': -10, 'dynamic_fee': 0, 'grid_price': 0,
+           'grid_fee': 10, 'support': 8}
+
+
+def test_support_is_saved_until_the_end_of_the_year():
+    load_days(date(2025, 11, 1), date(2026, 2, 28), 0)
+    tariffs = [('2025-11-01', {**SUPPORT, 'support': 25}), ('2026-02-01', {**SUPPORT, 'support': 4})]
+    result = get_costs('2025-11-01', '2026-02-28', *tariffs)
+    # The grid fee is covered, but not its VAT. 15 EUR of January are left for February.
+    assert [month['fixed']['support'] for month in result['months']] == pytest.approx([10] * 4)
+    assert [month['dynamic']['total'] for month in result['months']] == pytest.approx([2.1] * 4)
+    assert result['support'] and result['totals']['fixed']['support'] == pytest.approx(40)
+
+    # The rest of the earlier months is used when they are not selected
+    month, = get_costs('2026-02-01', '2026-02-28')['months']
+    assert month['fixed']['support'] == pytest.approx(10)
+    # Days have an equal part of the month
+    assert get_costs('2026-02-03', '2026-02-09')['totals']['fixed']['support'] == \
+        pytest.approx(2.5)
+
+    # The rest of the previous year is deleted
+    month, = get_costs('2026-01-01', '2026-01-31', ('2026-01-01', {**SUPPORT, 'support': 4}))['months']
+    assert month['fixed']['support'] == pytest.approx(4)
+    assert month['fixed']['total'] == pytest.approx(8.1)
+
+
+def test_support_smaller_than_the_bill():
+    load_days(date(2026, 11, 1), date(2026, 11, 30), 1)
+    result = get_costs('2026-11-01', '2026-11-30', ('2026-11-01', {'support': 20}))
+    without = get_costs('2026-11-01', '2026-11-30', ('2026-11-01', {}))
+    month, before = result['months'][0], without['months'][0]
+    for name in ('fixed', 'dynamic'):
+        assert month[name]['support'] == pytest.approx(20)
+        assert month[name]['total'] == pytest.approx(before[name]['total'] - 20)
+        assert month[name]['vat'] == before[name]['vat']
+    assert month['difference'] == pytest.approx(before['difference'])
+    assert not without['support'] and before['fixed']['support'] == 0
+
+
+def test_support_without_fixed_price():
+    load_days(date(2026, 11, 1), date(2026, 11, 30), 0)
+    result = get_costs('2026-11-01', '2026-11-30',
+                       ('2026-11-01', {**SUPPORT, 'contract': 'dynamic', 'fixed_price': None}))
+    assert result['months'][0]['fixed'] is None
+    assert result['totals']['dynamic']['support'] == pytest.approx(8)
+
+
 def test_tariff_api():
     load(('2026-12-01.json', make_file(date(2026, 12, 1), 60)))
     prices.update_prices()
@@ -348,7 +403,7 @@ def test_tariff_api():
         assert client.put(url, json=TARIFF).json() == [TARIFF | {'valid_from': '2026-12-01'}]
         assert len(client.put(url, json=TARIFF | {'fixed_price': 9}).json()) == 1
         assert client.put('/api/meters/x/tariffs/2026-12-01', json=TARIFF).status_code == 404
-        for wrong in ({'fixed_price': None}, {'vat': -1}, {'contract': 'x'}):
+        for wrong in ({'fixed_price': None}, {'vat': -1}, {'contract': 'x'}, {'support': -1}):
             assert client.put(url, json=TARIFF | wrong).status_code == 422
         params = {'meter': 'm1', 'first': '2026-11-30', 'last': '2026-12-01'}
         buckets = client.get('/api/series', params=params | {'group': 'day'}).json()['buckets']
@@ -389,10 +444,12 @@ def test_upgrade_of_tariffs():
         costs.save_tariff(conn, 'm1', date(2026, 12, 1), TARIFF)
         conn.execute('ALTER TABLE tariffs DROP COLUMN fixed_balancing')
         conn.execute('ALTER TABLE tariffs DROP COLUMN dynamic_balancing')
+        conn.execute('ALTER TABLE tariffs DROP COLUMN support')
     db.init()
     with db.connect() as conn:
         tariff, = costs.get_tariffs(conn, 'm1')
     assert tariff['fixed_price'] == 12 and tariff['fixed_balancing'] is True
+    assert tariff['support'] == 0
 
 
 def compare(first, last, phases=3, amperes=25, today=TODAY):

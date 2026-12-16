@@ -331,10 +331,11 @@ function describeDifference({ contract, totals }) {
   return `With the fixed price you would have paid ${amount} ${dynamicCheaper ? 'more' : 'less'} than with Nord Pool.`;
 }
 
-function costTable({ fixed, dynamic }) {
+function costTable({ fixed, dynamic }, support) {
   const row = (name, key) => [name, money(fixed?.[key]), money(dynamic[key]), signed(fixed && dynamic[key] - fixed[key])];
   return element('div', { className: 'table-wrap narrow' }, table(['€', 'Fixed price', 'Nord Pool', 'Difference'], [
     row('Electricity', 'energy'), row('Supplier monthly fee', 'fee'), row('Balancing capacity fee', 'balancing'), row('Grid fees', 'grid'), row('VAT', 'vat'),
+    ...(support ? [['State support', money(fixed && -fixed.support), money(-dynamic.support), signed(fixed && fixed.support - dynamic.support)]] : []),
   ], row('Total', 'total')));
 }
 
@@ -342,6 +343,7 @@ function costNotes(data) {
   const note = (text) => element('p', { className: 'note' }, text);
   return [
     ...(data.neto && data.totals ? [element('p', {}, `With NETO ${number(data.totals.paid)} of ${number(data.totals.consumed)} kWh are left to pay for. Grid fees are paid for all of them.`)] : []),
+    ...(data.support && data.totals ? [element('p', {}, 'The state support for protected users is subtracted from the costs. It does not cover VAT, and the unused part is saved for the next months until the end of the year.')] : []),
     ...(data.unpriced_hours ? [note(`${number(data.unpriced_hours, 0)} hours without a Nord Pool price are not included.`)] : []),
     ...(data.days_without_tariff ? [note(`${data.days_without_tariff} days before the first entry in Prices are not included.`)] : []),
     ...(data.months_without_balancing.length ? [note(`The balancing capacity fee is not entered for ${data.months_without_balancing.join(', ')}, so it is not included. Add it in Settings.`)] : []),
@@ -358,7 +360,7 @@ function renderDashboardCosts(node, data) {
     return;
   }
   node.append(element('div', { className: 'card' }, element('h2', {}, 'Total costs'),
-    element('p', { className: 'headline' }, describeDifference(data)), ...costNotes(data), costTable(data.totals)));
+    element('p', { className: 'headline' }, describeDifference(data)), ...costNotes(data), costTable(data.totals, data.support)));
 }
 
 function drawCosts(node, data) {
@@ -422,7 +424,7 @@ function renderCosts(result, data, name) {
       element('div', { className: 'table-wrap' }, table(columns, data.months.map((month) => [`${monthName(month)}${month.complete ? '' : ' ⚠'}`, ...cells(month)]), ['Total', ...cells(data.totals)])),
       element('p', { className: 'muted' }, 'Costs include the supplier, balancing and grid fees and VAT. Average prices are without VAT and fees, Nord Pool includes the supplier markup and is weighted by your consumption. A positive difference means that Nord Pool is more expensive. Electricity sent to the grid is not included.'),
       csv),
-    element('div', { className: 'card' }, element('h2', {}, 'Total costs'), costTable(data.totals)));
+    element('div', { className: 'card' }, element('h2', {}, 'Total costs'), costTable(data.totals, data.support)));
   result.redraw = () => drawCosts(chart, data);
   result.redraw();
 }
@@ -662,6 +664,7 @@ function renderSuppliers(result, data, name) {
     result.append(element('p', { className: 'headline' }, text));
   }
   if (data.neto) result.append(element('p', {}, `With NETO ${number(paid, 0)} of ${number(consumed, 0)} kWh are left to pay for. Before changing the supplier check that it accepts NETO accounting, because leaving it deletes the saved electricity.`));
+  if (data.support) result.append(element('p', {}, 'The state support for protected users is not subtracted here. It also covers the grid fees, so if it is larger than your bill, a cheaper offer saves less than shown. Before changing the supplier check that it provides the support, because the unused part is not transferred.'));
   if (!current) result.append(note('Enter the prices of your current contract in Settings to compare the offers with it.'));
   if (data.unpriced_hours) result.append(note(`${number(data.unpriced_hours, 0)} hours without a Nord Pool price are not included.`));
   if (data.months_without_balancing.length) result.append(note(`The balancing capacity fee is not entered for ${data.months_without_balancing.join(', ')}. Add it in Settings.`));
@@ -799,6 +802,12 @@ function showTaxes() {
   elements.fixed_price.required = elements.contract.value === 'fixed';
 }
 
+function showSupport() {
+  const { support } = $('#tariff-form').elements;
+  support.disabled = !$('#has-support').checked;
+  support.parentElement.hidden = support.disabled;
+}
+
 function showConnection() {
   $$('.connection').forEach((label) => { label.hidden = !$('#plan').value; });
 }
@@ -840,6 +849,9 @@ function fillTariff(tariff) {
   const form = $('#tariff-form');
   form.reset();
   Object.entries(tariff).forEach(([name, value]) => { form.elements[name].value = value ?? ''; });
+  $('#has-support').checked = tariff.support > 0;
+  if (!tariff.support) form.elements.support.value = '';
+  showSupport();
   selectPlan();
   showTaxes();
 }
@@ -855,10 +867,11 @@ function showTariffs(tariffs) {
     });
     return [longDate(tariff.valid_from), tariff.contract === 'fixed' ? 'Fixed price' : 'Nord Pool',
       ...['fixed_price', 'fixed_fee', 'markup', 'dynamic_fee', 'grid_price', 'grid_fee'].map((name) => ({ number: number(tariff[name], name.endsWith('fee') ? 2 : 3) })),
+      { number: tariff.support ? number(tariff.support) : '–' },
       { number: element('span', { className: 'actions' }, edit, remove) }];
   });
   $('#tariffs').replaceChildren(rows.length
-    ? table(['Valid from', 'Contract', 'Fixed, ct/kWh', 'Fixed fee, €', 'Markup, ct/kWh', 'Nord Pool fee, €', 'Grid, ct/kWh', 'Grid fee, €', ''], rows)
+    ? table(['Valid from', 'Contract', 'Fixed, ct/kWh', 'Fixed fee, €', 'Markup, ct/kWh', 'Nord Pool fee, €', 'Grid, ct/kWh', 'Grid fee, €', 'State support, €', ''], rows)
     : element('p', { className: 'muted' }, 'No prices are entered for this meter.'));
   const meter = meters.find(({ id }) => id === state.meter);
   if (tariffs.length) fillTariff({ ...tariffs.at(-1) });
@@ -974,6 +987,7 @@ $('#upload-form').addEventListener('submit', (event) => {
 });
 
 $('#tariff-form').addEventListener('input', showTaxes);
+$('#has-support').addEventListener('change', showSupport);
 $$('#plan, #phases, #amperes').forEach((select) => select.addEventListener('change', fillPlan));
 $$('[name=grid_price], [name=grid_fee]').forEach((input) => input.addEventListener('input', selectPlan));
 $('#balancing-form').addEventListener('submit', (event) => { event.preventDefault(); attempt(() => saveBalancing(event.target)); });
