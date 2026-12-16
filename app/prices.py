@@ -3,6 +3,8 @@ Nord Pool day-ahead prices of Latvia from the public API of Elering
 """
 
 import json
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -12,6 +14,9 @@ from .db import connect, day_start, local_date, next_day
 URL = 'https://dashboard.elering.ee/api/nps/price'
 MAX_DAYS = 31
 
+# Seconds to wait before trying again after a temporary failure
+RETRY_DELAYS = (2, 5)
+
 # Prices were hourly before 2025-10-01 00:00 CET
 QUARTERS_SINCE = int(datetime(2025, 9, 30, 22, tzinfo=timezone.utc).timestamp())
 
@@ -20,6 +25,24 @@ class PriceError(Exception):
     """
     Prices can not be retrieved
     """
+
+
+def _is_temporary(error):
+    """Check that the request may succeed when repeated."""
+    return (not isinstance(error, urllib.error.HTTPError)
+            or error.code == 429 or error.code >= 500)
+
+
+def _load(request):
+    """Get the JSON response, temporary failures are retried."""
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response)
+        except OSError as error:
+            if delay is None or not _is_temporary(error):
+                raise
+        time.sleep(delay)
 
 
 def _fetch(start, end):
@@ -33,8 +56,7 @@ def _fetch(start, end):
     request = urllib.request.Request(f'{URL}?{urllib.parse.urlencode(times)}',
                                      headers={'User-Agent': 'edisplay'})
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            items = json.load(response)['data'].get('lv', [])
+        items = _load(request)['data'].get('lv', [])
         prices = [(int(item['timestamp']), float(item['price'])) for item in items]
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise PriceError(f'Prices could not be retrieved: {error}') from error

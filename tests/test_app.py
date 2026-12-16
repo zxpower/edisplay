@@ -2,7 +2,9 @@
 Tests of the import, prices, queries and API
 """
 
+import io
 import json
+import urllib.error
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -151,6 +153,33 @@ def test_hourly_prices_before_the_change(monkeypatch):
     monkeypatch.setattr(prices.urllib.request, 'urlopen', lambda *_, **__: Response())
     assert prices._fetch(switch - 3600, switch + 900) == [
         (switch - 3600, 5), (switch - 2700, 5), (switch - 1800, 5), (switch - 900, 5), (switch, 7)]
+
+
+@pytest.mark.parametrize('failures,attempts,succeeds', [
+    ([urllib.error.URLError('no address')], 2, True),
+    ([TimeoutError(), 503], 3, True),
+    ([urllib.error.URLError('no address')] * 3, 3, False),
+    ([404], 1, False),
+])
+def test_prices_are_retried(monkeypatch, failures, attempts, succeeds):
+    monkeypatch.undo()
+    calls, delays = [], []
+
+    def urlopen(*_, **__):
+        calls.append(1)
+        if len(calls) > len(failures):
+            return io.StringIO('{"data": {"lv": []}}')
+        error = failures[len(calls) - 1]
+        raise urllib.error.HTTPError('', error, '', {}, None) if isinstance(error, int) else error
+    monkeypatch.setattr(prices.urllib.request, 'urlopen', urlopen)
+    monkeypatch.setattr(prices.time, 'sleep', delays.append)
+
+    if succeeds:
+        assert prices._fetch(0, 900) == []
+    else:
+        with pytest.raises(prices.PriceError):
+            prices._fetch(0, 900)
+    assert len(calls) == attempts and delays == [2, 5][:attempts - 1]
 
 
 def test_weekday_profile():
